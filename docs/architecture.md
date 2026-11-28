@@ -75,9 +75,18 @@ that. Three independent bounds sit under the guardians on each source chain:
 - **Custody counter.** Each endpoint counts what it holds per token and never releases more,
   whatever an attestation says. A compromised committee can drain what an endpoint holds, not
   more.
-- **Release caps.** Per-transfer and daily caps (a fixed UTC-day window, so up to twice the cap
-  can leave across midnight), on releases only. Locks are not capped:
-  releases are the loss surface.
+- **Release caps.** Per-transfer and daily caps, on releases only. Locks are not capped:
+  releases are the loss surface. The daily window is a **fixed UTC day** (`block.timestamp /
+  1 days`; the same day index on Solana), not a rolling 24 hours. A full cap can leave just
+  before 00:00 UTC and another just after, so the worst case this bound allows is **twice the
+  daily cap** per token per endpoint within minutes. State the bound as twice the cap.
+- **A cap is shared, so it can be used up.** The caps count every release of a token on an
+  endpoint, whoever made it. Anyone who moves a day's cap through the bridge themselves (lock,
+  mint, burn, release, at the cost of the fees) makes every other release of that token on that
+  endpoint revert until the next UTC day; cycling Rand's mint window does the same to mints.
+  Nothing is lost: the delayed attestations stay valid and are submitted again when the window
+  has room. Per-sender accounting is not possible for a shielded chain's burns; the answer is
+  monitoring and caps sized to expected volume.
 
 A fourth bound sits in each guardian, before it signs, and needs no contract change (BRG-1,
 `daemons/README.md`, `[guardian.limits]`): a per-transfer cap (over it, the transfer is withheld
@@ -89,8 +98,10 @@ ignores them, and they are in force on a guardian only while its config has the 
 daily mint cap) and fails when an enabled backing has none.
 
 What the endpoints do not have, and cannot get without a new deployment because they are not
-upgradeable: a delay between an accepted release and its payout, a cap on locks, and a cap across
-tokens. The guardian-side delay and all-token window are the stand-ins until then.
+upgradeable: a rolling cap window, a delay between an accepted release and its payout, a cap on
+locks, and a cap across tokens. The guardian-side rolling window, delay and all-token window are
+the stand-ins until then; `docs/mainnet-deployment.md` ("Next endpoint deploy") lists what the
+next deployment changes.
 
 On Rand there is no custody to bound. A mint appends one deposit note of the bridged asset to
 the shielded pool (the asset is `(home chain, token)`, carried in the note as a dense registry
@@ -388,8 +399,15 @@ and, on Tron, drop the fork guard.
 | contract | chain id | consistency level | fork guard |
 |---|---|---|---|
 | `EthereumRandBridge` | 2 | 1 (finalized) | on |
-| `BscRandBridge` | 3 | 15 blocks | on |
-| `TronRandBridge` | 4 | 19 (solidified) | off: the TVM's `chainid` is not dependable |
+| `BscRandBridge` | 3 | 15 | on |
+| `TronRandBridge` | 4 | 19 | off: the TVM's `chainid` is not dependable |
+
+The consistency level is a byte the contract writes into each message and nothing checks
+(`spec/ATTESTATION.md` §3.2). It is **not** what a guardian waits for. Guardians wait for each
+chain's own finality, set in their configs: the `finalized` block on Ethereum, on BSC (fast
+finality) and on Tron (the latest solidified block). The 15 and 19 pinned in the deployed BSC and
+Tron contracts are block counts from when they were written; BSC's 15 dated from 3-second blocks
+and is under one validator's turn today (monorepo #95), so no guardian reads BSC at a count.
 
 ### 6.1 Storage
 
@@ -448,7 +466,8 @@ Steps as in the table in Section 5. Two decoding rules are specific to EVM-famil
 reverts `BadTokenAddress` or `BadRecipient`, and a zero recipient reverts `ZeroRecipient`. Attested
 dust that denormalises to zero native units reverts `ZeroAmount` rather than consuming the digest
 for nothing, which leaves the burn re-submittable if the token is later reconfigured. The daily
-window is `block.timestamp / 1 days`. The whole attested amount leaves custody; the protocol fee
+window is `block.timestamp / 1 days`: a fixed UTC day, so twice the cap can leave across midnight
+(§2). The whole attested amount leaves custody; the protocol fee
 (§3.5) moves to `accruedFees`, the relayer fee and the remainder are paid through `_push`, which
 ignores the token's return value and requires the contract's balance to fall by exactly the amount
 paid (Tron USDT returns `false` from a successful `transfer`).

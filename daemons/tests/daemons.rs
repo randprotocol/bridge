@@ -446,7 +446,8 @@ fn a_relayer_cannot_bind_a_taken_registration_port() {
 // ---- the mainnet guard (BR-601) ------------------------------------------------
 
 /// A guardian config on Rand chain `chain_id` (none: `""`) whose Rand node does not answer, with
-/// every BR-601 control in place, less the ones named in `drop` ("rpcs", "peers", "limits").
+/// every BR-601 control in place, less the ones named in `drop` ("rpcs", "peers", "limits",
+/// and "finality": Ethereum read at a confirmation count, monorepo #95).
 fn guard_config(dir: &Path, chain_id: &str, drop: &[&str]) -> std::path::PathBuf {
     let rand_rpcs = if drop.contains(&"rpcs") { "" } else { "rpcs = [\"http://127.0.0.1:2\"]\nrpc_quorum = 2\n" };
     let eth_rpcs = if drop.contains(&"rpcs") { "" } else { "rpcs = [\"http://127.0.0.1:4\"]\n" };
@@ -462,11 +463,12 @@ fn guard_config(dir: &Path, chain_id: &str, drop: &[&str]) -> std::path::PathBuf
     } else {
         format!("{chain_id}\ngenesis_hash = \"{}\"", "ca".repeat(32))
     };
+    let finality = if drop.contains(&"finality") { "15" } else { "\"finalized\"" };
     write_config(
         dir,
         &format!(
             "data_dir = {data:?}\npoll_secs = 1\n[rand]\nrpc = \"http://127.0.0.1:1\"\n{rand_rpcs}{chain_id}\nemitter = {emitter:?}\n\n\
-             [[evm]]\nname = \"ethereum\"\nchain = 2\nkind = \"evm\"\nrpc = \"http://127.0.0.1:3\"\n{eth_rpcs}contract = {CONTRACT:?}\nfinality = 0\n\n\
+             [[evm]]\nname = \"ethereum\"\nchain = 2\nkind = \"evm\"\nrpc = \"http://127.0.0.1:3\"\n{eth_rpcs}contract = {CONTRACT:?}\nfinality = {finality}\n\n\
              [guardian]\nlisten = \"127.0.0.1:0\"\n{peers}\n{limits}",
             data = dir.join("data"),
             emitter = hex::encode(RAND_EMITTER),
@@ -507,6 +509,8 @@ fn each_missing_guard_alone_stops_a_public_chain_guardian() {
         ("rpcs", "evm.ethereum: 1 provider"),
         ("peers", "guardian.peers"),
         ("limits", "[guardian.limits]"),
+        // monorepo #95: a confirmation count on a chain that reports its own finality.
+        ("finality", "evm.ethereum: finality = 15 (a confirmation count)"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let text = failure(strict_guardian_cmd(), &guard_config(dir.path(), "chain_id = 21", &[drop]));
@@ -531,7 +535,10 @@ fn a_fully_guarded_public_chain_guardian_and_a_devnet_guardian_start() {
     let text = failure(strict_guardian_cmd(), &guard_config(dir.path(), "chain_id = 21", &[]));
     assert!(past_the_guard(&text), "{text}");
     // A devnet (chain ids under 14) is not held to the guard; the node check still applies.
-    let text = failure(strict_guardian_cmd(), &guard_config(dir.path(), "chain_id = 7", &["rpcs", "peers", "limits"]));
+    let text = failure(
+        strict_guardian_cmd(),
+        &guard_config(dir.path(), "chain_id = 7", &["rpcs", "peers", "limits", "finality"]),
+    );
     assert!(past_the_guard(&text), "{text}");
 }
 

@@ -11,6 +11,7 @@ use anyhow::{anyhow, Result};
 use bridge_codec::{quorum, Attestation, Payload, CHAIN_RAND, CHAIN_SOLANA};
 
 use crate::api::{Collected, GuardianClient};
+use crate::config::Floors;
 use crate::crypto::RawSignature;
 use crate::message::Observed;
 use crate::pq::{self, PqSignature};
@@ -125,8 +126,10 @@ pub struct Destinations {
     pub endpoints: BTreeMap<u16, EndpointSubmitter>,
     pub solana: Option<SolanaSubmitter>,
     pub rand: Option<RandSubmitter>,
-    /// Smallest attested relayer fee worth a release; 0 relays everything.
-    pub min_relayer_fee: u64,
+    /// What is not worth delivering: the relayer-fee floor per destination
+    /// and the smallest lock and release amounts (monorepo #96). The default
+    /// relays everything.
+    pub floors: Floors,
 }
 
 /// Records everything final a source has to offer. Returns how many new
@@ -259,8 +262,8 @@ pub enum Progress {
     },
     /// A deposit whose recipient has not registered a Rand address.
     AwaitingRecipient,
-    /// Not ours to relay: no submitter for the destination, or the fee is
-    /// below this relayer's floor.
+    /// Not ours to relay: no submitter for the destination, or the amount
+    /// or the relayer fee is below this relayer's floor.
     Skipped(String),
 }
 
@@ -295,12 +298,24 @@ pub async fn relay_one(
             "no submitter for chain {to_chain}"
         )));
     }
+    // Then the floors, still before any guardian is asked: delivering costs
+    // this relayer gas (a release) or a proof and a Rand fee (a mint) whatever
+    // the amount, so a transfer under them is left pending. Nothing is lost:
+    // the message stays in the store and its attestation stays valid.
+    let floors = &destinations.floors;
+    let amount = transfer.amount_u128().unwrap_or(0);
+    let amount_floor = floors.amount(to_chain);
+    if amount < u128::from(amount_floor) {
+        return Ok(Progress::Skipped(format!(
+            "amount {amount} below the floor {amount_floor} for chain {to_chain}"
+        )));
+    }
     if to_chain != CHAIN_RAND {
         let fee = transfer.fee_u128().unwrap_or(0);
-        if fee < u128::from(destinations.min_relayer_fee) {
+        let fee_floor = floors.relayer_fee(to_chain);
+        if fee < u128::from(fee_floor) {
             return Ok(Progress::Skipped(format!(
-                "relayer fee {fee} below the floor {}",
-                destinations.min_relayer_fee
+                "relayer fee {fee} below the floor {fee_floor}"
             )));
         }
     }

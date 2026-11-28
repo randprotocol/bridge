@@ -80,7 +80,7 @@ fn destinations(config: &Config, section: &RelayerConfig) -> Result<Destinations
         endpoints,
         solana,
         rand,
-        min_relayer_fee: section.min_relayer_fee,
+        floors: section.floors()?,
     })
 }
 

@@ -10,6 +10,31 @@ read it before touching anything there, it is worked on by many sessions in para
   or script defaults; scripts read them from `~/.rand-bridge/mainnet-set1/hosts.txt` and
   `~/.rand-bridge/relayer-host/host.txt` (`public <ip>`, `hostkey SHA256:…`) or the environment.
 
+## State as of 2026-11-28 — attack-review fixes (monorepo #95, #96, #99): repository only, NOT deployed
+
+- **Finality (#95).** Every `mainnet/*.toml` reads BSC and Tron at `finality = "finalized"` (BSC
+  fast finality; Tron's latest solidified block), as Ethereum already did. The BR-601 guard now
+  also refuses a confirmation count, `"safe"` or `"latest"` on bridge chains 2 and 3
+  (`EvmConfig::finality_gap`, `FINALITY_TAG_CHAINS`); Tron is changed in the configs but not
+  held by the guard. **The hosts still run `finality = 15` / `19`**: the change is one line per
+  section per host and the running binaries accept it (`docs/guardian-hosts.md`, "Finality lines
+  at the next roll"). A new binary does not start on the old host file.
+- **Why 15 was wrong:** BSC's block time is 0.45 s since Fermi (BEP-619) with 16 consecutive
+  blocks per validator turn, so 15 confirmations (about 7 s) sat inside one validator's turn.
+  The contracts' `consistencyLevel` (15, 19) is informational and stays; never read it as the
+  waiting rule.
+- **Relayer floors (#96).** `[relayer]` takes `min_relayer_fee_by_chain`, `min_lock_amount`,
+  `min_release_amount` and `min_release_amount_by_chain` (`config::Floors`); `min_relayer_fee` is
+  the fallback. **Every official client sends a relayer fee of 0** (the wallet's optional field,
+  `rand bridge-burn --relayer-fee` default, randbridge.org's guided withdrawal), so the mainnet
+  fee floors are 0 on purpose: a positive floor strands those releases until it is lowered.
+  Raise the clients' defaults first, then the floor. The amount floors (0.10 lock, 0.05 release)
+  are the bound meanwhile; the release floor must stay under the lock floor.
+- **Caps (#99).** The endpoints' daily cap is a fixed UTC day: the bound is twice the cap across
+  midnight, and a cap can be used up by anyone to delay others. Docs say so; the contract changes
+  wait in `docs/mainnet-deployment.md`, "Next endpoint deploy" (rolling window; BR-1001, which
+  is on `main` but not in the deployed endpoints).
+
 ## State as of 2026-11-20 — chain-22 prep: fullnode e79070a7 (zkVM constraint set 11), NOT cut, NOT deployed
 
 - **Branch `feat/cs11-chain22`** builds against fullnode main `e79070a7` (PR #194's set-11 re-vendor,

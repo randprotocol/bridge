@@ -22,7 +22,10 @@ Stated once, so it is on the record next to the decision:
 
 Cheapest mitigation that keeps "mainnet directly": whitelist with small caps first
 (`setToken(token, true, perTransferCap, dailyCap)`), run one real round trip per chain, then raise
-the caps. Caps bound what a bug or a compromised quorum can take per day.
+the caps. Caps bound what a bug or a compromised quorum can take: per endpoint and token, up to
+**twice** the daily cap in a short time, because the window is a fixed UTC day and a full cap can
+leave on each side of midnight. A cap is also shared: anyone can use it up with their own
+transfers and delay others until the next UTC day (nothing is lost; the attestations stay valid).
 
 ## 1. Inputs (all must exist before anything is broadcast)
 
@@ -53,8 +56,9 @@ without `PAUSER`, or with a guardian key / emitter that appears in a testnet dep
 5. Whitelist tokens from the admin, addresses from `docs/architecture.md` §10.1 re-checked against
    the issuers' pages: USDT and USDC on Ethereum, BSC and Solana; **USDT only on Tron** (Tron USDC
    is discontinued). Start with small caps.
-6. Start the six guardians (`daemons/`, one per operator) with `finality = "finalized"` /
-   15 / 19 and the deployment blocks as `start_block`; start at least one relayer with funded gas
+6. Start the six guardians (`daemons/`, one per operator) with `finality = "finalized"` on
+   Ethereum, BSC and Tron (never a block count: monorepo #95) and the deployment blocks as
+   `start_block`; start at least one relayer with funded gas
    keys and a Rand wallet holding RAND for mints. On Tron, stake TRX for energy or require a
    relayer fee that covers ~30–45 TRX per release.
 7. One round trip per chain with a few dollars: lock → mint on Rand → burn → release. Check

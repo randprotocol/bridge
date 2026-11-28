@@ -23,7 +23,7 @@ chain = 3
 kind = "evm"
 rpc = "https://bsc-rpc.publicnode.com"
 contract = "0x7aF6b17047C1db6cB54347FdEa45cF9179075bfA"
-finality = 15
+finality = "finalized"            # BSC fast finality (BEP-126): the node's own finalized block, never a block count (monorepo #95; a count does not load on a public chain)
 start_block = 125030322          # the 2026-09-30 endpoint (deploy block; BSC: 1 h before the cut); cursors start at sequence 1, past the consume-step lock
 max_log_range = 1000
 
@@ -33,7 +33,7 @@ chain = 4
 kind = "tron"
 rpc = "https://tron-rpc.publicnode.com"   # TronGrid rate-limits one IP without an API key
 contract = "0x6410797df959987a5baf65b5fab97edeb34d5163"   # TK6JJv55CCkFjNHq7WwoU91GKaZEiC93me
-finality = 19
+finality = "finalized"            # the latest solidified block, as java-tron's JSON-RPC reports it (was 19 blocks behind the head)
 start_block = 86699346          # the 2026-09-30 endpoint (deploy block; BSC: 1 h before the cut); cursors start at sequence 1, past the consume-step lock
 max_log_range = 1000
 
@@ -61,6 +61,29 @@ guardian_addresses = [
 solana_cli = "../solana/target/release/rand-bridge-cli"
 rand_cli = "/Users/dendisuhubdy/rand-node-a/bin-v067rc1/rand"   # the chain-18 build (fullnode v0.6.7-rc1 0017de7); wallet via RAND_KEY, node via RAND_RPC
 listen = "127.0.0.1:7080"
+
+# What this relayer does not deliver (monorepo #96). Every amount is in attested 8-decimal units
+# (100000000 = 1 token), the unit of the signed transfer. A transfer under a floor is skipped, not
+# dropped: it stays pending and its attestation stays valid, so lowering the floor delivers it.
+#
+# Relayer fee, per release destination (2 Ethereum, 3 BSC, 4 Tron, 5 Solana). The fee is a portion
+# of the release paid to whoever submits it. It is 0 on every chain TODAY because every official
+# client sends 0: `rand bridge-burn` defaults --relayer-fee to 0, the wallet's "Relayer fee
+# (optional)" field starts empty, and randbridge.org's guided withdrawal names no fee. A floor
+# above 0 would leave those users' releases undelivered. Raise a chain's entry to that chain's
+# release gas cost only after the clients attach at least that much by default.
+min_relayer_fee = 0                       # the fallback for a destination without an entry below
+min_relayer_fee_by_chain = { 2 = 0, 3 = 0, 4 = 0, 5 = 0 }
+
+# Amount floors: the bound that holds while the fee floor is 0. Releases count against the daily
+# cap (1,000 per token per endpoint), so a release floor of 0.05 limits what this relayer pays for
+# to 20,000 releases per token per endpoint per day; with no floor the limit is the cap divided by
+# one unit. The release floor sits under the lock floor so that a deposit made at the lock floor
+# can be withdrawn whole after Rand's fee on the mint and on the burn. No official client states a
+# minimum yet: an amount under these floors typed into one waits until the floor is lowered.
+min_lock_amount = 10000000                # 0.10 token: the smallest lock minted on Rand (a mint costs a proof and a Rand fee)
+min_release_amount = 5000000              # 0.05 token: the smallest release delivered, on a destination without an entry below
+min_release_amount_by_chain = { 2 = 5000000, 3 = 5000000, 4 = 5000000, 5 = 5000000 }   # 0.05 token each
 
 # rand-bridge-audit --config mainnet/relayer.toml --governance (BR-3). Until the
 # handover in docs/governance.md is done every endpoint fails it, as it should.

@@ -21,9 +21,15 @@ relayer ◀──GET /v1/signature/{emitter_chain}/{sequence}──────�
 
 ## Guardian
 
-- Reads each source only past its **consistency level** (`finality` in the config: `finalized`
-  on Ethereum, 15 confirmations on BSC, 19 on Tron; Solana at `finalized` commitment; a Rand
-  block is final when it commits).
+- Reads each source only at the chain's **own finality** (`finality` in the config): the
+  `finalized` block tag on Ethereum, on BSC (fast finality, BEP-126) and on Tron (the latest
+  solidified block); Solana at `finalized` commitment; a Rand block is final when it commits.
+  `finality` also takes a count of blocks behind the head, for a test chain. On a public Rand
+  chain the guardian does not start with a count, `"safe"` or `"latest"` on Ethereum or BSC
+  (monorepo #95): a count encodes a block time and a proposer turn length that a fork of the
+  chain changes. BSC's former 15 blocks dated from 3-second blocks; at 0.45-second blocks with 16
+  consecutive blocks per validator turn it was under one validator's turn. If a chain's finality
+  stalls, the `finalized` block stops moving and the guardian waits with it.
 - Reads each chain through **several providers** when `rpcs` is configured (BR-4). Every provider
   scans the same range, capped at the safe head a quorum of them reach (the `rpc_quorum`-th
   highest), and only what `rpc_quorum` of them (default a majority) report identically is read:
@@ -32,7 +38,8 @@ relayer ◀──GET /v1/signature/{emitter_chain}/{sequence}──────�
   agrees with nothing. So one provider can neither get an invented or altered lock signed nor move
   the cursor past a real one. One `rpc` alone still works on a devnet, with a startup warning.
   On a public Rand chain (id 14 and up, or none configured) the guardian **refuses to start**
-  without at least two providers at a quorum of at least two on every watched chain, a non-empty
+  without at least two providers at a quorum of at least two on every watched chain,
+  `finality = "finalized"` on Ethereum and BSC, a non-empty
   `guardian.peers` and `[guardian.limits]` (BR-601; `--check-config`, and the emergency-only
   `--unsafe-skip-mainnet-guards`: `docs/guardian-hosts.md`, "The mainnet guard"). A provider URL
   that carries an API key is written as a `${NAME}` placeholder and filled from the environment.
@@ -52,7 +59,9 @@ relayer ◀──GET /v1/signature/{emitter_chain}/{sequence}──────�
 - **Caps every message before it signs** (BRG-1, `[guardian.limits]`): a per-transfer cap and a
   per-window cap (default 86,400 s, rolling, on the guardian's own clock), per token and direction
   (deposits and releases counted apart), in attested 8-decimal units, with per-token overrides. The
-  mainnet configs carry the published caps: 100 per transfer, 1,000 per day. A transfer over the
+  mainnet configs carry the published caps: 100 per transfer, 1,000 per day. (The guardian's
+  window is rolling. The endpoints' own daily cap is a fixed UTC day, so across midnight up to
+  twice the cap can leave an endpoint: `docs/architecture.md` §2.) A transfer over the
   per-transfer cap is **withheld**: not signed, recorded in `data_dir/held/<chain>/<sequence>.json`
   with the reason, logged at error level and listed in `/v1/health` (`held`) and by
   `rand-guardian --config <file> --list-held`; it is signed only when an operator releases that one
@@ -138,6 +147,21 @@ Nothing here is deployed by merging it. Before a guardian host gets a binary bui
   member of the guardian set (read from `rand_getBridgeState`).
 - Uses exactly a quorum, lowest indices first (every extra signature is 66 bytes and one more
   recovery; Solana has no slack).
+- **Floors** (monorepo #96), in `[relayer]`, all in attested 8-decimal units (100000000 = 1
+  token). Delivering costs the relayer gas for a release, and a proof and a Rand fee for a mint,
+  whatever the amount, so it skips what is under a floor before asking any guardian:
+  - `min_relayer_fee`, and `min_relayer_fee_by_chain = { 2 = …, 3 = …, 4 = …, 5 = … }` per
+    release destination. A chain without an entry uses the single key. A mint has no fee floor:
+    its relayer fee is not paid on Rand.
+  - `min_lock_amount`: the smallest lock minted on Rand.
+  - `min_release_amount`, and `min_release_amount_by_chain`: the smallest release delivered.
+
+  A skipped transfer is not lost. It stays pending in the relayer's store, its attestation stays
+  valid, and it is delivered once the floor is lowered or by any other relayer. Set a fee floor
+  only as high as the clients attach by default: the wallet, `rand bridge-burn` and
+  randbridge.org all send a relayer fee of 0 today, so `mainnet/relayer.toml` keeps every fee
+  floor at 0 and bounds the cost with the amount floors (0.10 token per lock, 0.05 per release).
+  The amount floors need the same care: no client states a minimum yet.
 - **Deposits need the recipient's address.** A lock names only the 32-byte recipient hash, but
   minting seals a note to the full `rand1…` address. Whoever wants a deposit relayed registers the
   address (`POST /v1/recipients`, or `recipients_file`). The chain refuses a mint whose address does

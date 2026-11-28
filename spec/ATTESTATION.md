@@ -40,6 +40,12 @@ which runs to the end of the body.
 | 1 | `consistency_level` (u8, informational: the depth the emitter asks guardians to wait) |
 | rest | `payload` |
 
+`consistency_level` is carried and signed but never checked, and it is not the guardians' waiting
+rule. A guardian signs a lock only once the emitting chain itself reports the block final: the
+`finalized` block on Ethereum, BSC and Tron, `finalized` commitment on Solana, a committed block
+on Rand. The values the deployed endpoints write (Ethereum 1, BSC 15, Tron 19) are fixed in
+their bytecode; the BSC and Tron ones are block counts that guardians do not use.
+
 ### 3.3 Digest and signatures
 
 ```
