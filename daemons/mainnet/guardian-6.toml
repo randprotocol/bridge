@@ -29,7 +29,7 @@ rpc = "https://bsc-rpc.publicnode.com"
 rpcs = ["${GUARDIAN_RPC_BSC}"]        # no second keyless BSC provider serves eth_getLogs over 1,000 blocks
 rpc_quorum = 2
 contract = "0x7aF6b17047C1db6cB54347FdEa45cF9179075bfA"
-finality = 15
+finality = "finalized"            # BSC fast finality (BEP-126): the node's own finalized block, never a block count (monorepo #95; a count does not load on a public chain)
 start_block = 125030322         # the 2026-09-30 endpoint (deploy block, 1 h before the cut); cursors start at sequence 1
 max_log_range = 1000
 
@@ -41,7 +41,7 @@ rpc = "https://tron-rpc.publicnode.com"   # TronGrid rate-limits one IP without 
 rpcs = ["https://api.trongrid.io", "${GUARDIAN_RPC_TRON}"]
 rpc_quorum = 2
 contract = "0x6410797df959987a5baf65b5fab97edeb34d5163"   # TK6JJv55CCkFjNHq7WwoU91GKaZEiC93me
-finality = 19
+finality = "finalized"            # the latest solidified block, as java-tron's JSON-RPC reports it (was 19 blocks behind the head)
 start_block = 86699346          # the 2026-09-30 endpoint (deploy block); cursors start at sequence 1
 max_log_range = 1000
 

@@ -806,7 +806,7 @@ fn no_destinations() -> Destinations {
         endpoints: BTreeMap::new(),
         solana: None,
         rand: None,
-        min_relayer_fee: 0,
+        floors: Default::default(),
     }
 }
 
@@ -884,7 +884,7 @@ async fn messages_this_relayer_cannot_or_will_not_relay_are_skipped_before_askin
     let evm = tool_evm_consumed(true);
     let mut dest = no_destinations();
     dest.endpoints.insert(2, evm.0);
-    dest.min_relayer_fee = 2_000_000;
+    dest.floors.min_relayer_fee = 2_000_000;
     let why = skipped(
         relayer::relay_one(
             &burn(0, 2, 50_000_000, 1_000_000),
@@ -901,6 +901,89 @@ async fn messages_this_relayer_cannot_or_will_not_relay_are_skipped_before_askin
         .stores
         .iter()
         .all(|s| s.sequences(api::SIGNED, 1).unwrap().is_empty()));
+}
+
+/// monorepo #96: the floors are per destination. A chain's own entry decides for that chain,
+/// the single key for the rest, and a transfer under a floor is skipped before any guardian is
+/// asked, so it costs this relayer nothing.
+#[tokio::test]
+async fn the_floors_are_per_destination_chain() {
+    let (dir, rstore) = store();
+    let g = guardians(6, 0, &[]).await;
+    let set = set_of(&g.keys);
+    let mut dest = no_destinations();
+    dest.floors.min_relayer_fee = 10;
+    dest.floors.min_relayer_fee_by_chain = BTreeMap::from([(2, 1_000), (3, 0)]);
+    dest.floors.min_release_amount = 500;
+    dest.floors.min_release_amount_by_chain = BTreeMap::from([(4, 5_000)]);
+    dest.floors.min_lock_amount = 100_000_001;
+
+    // Routing comes first, as before: this relayer has no submitter yet.
+    for chain in [2u16, 3, 4] {
+        let why = floor_skip(relay(burn(0, chain, 1, 0), &rstore, &g, &set, &dest).await);
+        assert_eq!(why, format!("no submitter for chain {chain}"));
+    }
+
+    // With submitters for 2, 3 and 4 the floors decide.
+    let (eth, _eth_node) = tool_evm_consumed(true);
+    let (bsc, _bsc_node) = tool_evm_consumed(true);
+    let (tron, _tron_node) = tool_evm_consumed(true);
+    dest.endpoints.insert(2, eth);
+    dest.endpoints.insert(3, bsc);
+    dest.endpoints.insert(4, tron);
+
+    // Chain 2 has its own fee floor, above the fallback.
+    let why = floor_skip(relay(burn(0, 2, 50_000, 999), &rstore, &g, &set, &dest).await);
+    assert_eq!(why, "relayer fee 999 below the floor 1000");
+    // Chain 4 has none: the single key is its floor.
+    let why = floor_skip(relay(burn(0, 4, 50_000, 9), &rstore, &g, &set, &dest).await);
+    assert_eq!(why, "relayer fee 9 below the floor 10");
+    // Amounts: chain 4's own floor, and the fallback on chain 2. The amount is looked at first.
+    let why = floor_skip(relay(burn(0, 4, 4_999, 4_999), &rstore, &g, &set, &dest).await);
+    assert_eq!(why, "amount 4999 below the floor 5000 for chain 4");
+    let why = floor_skip(relay(burn(0, 2, 499, 0), &rstore, &g, &set, &dest).await);
+    assert_eq!(why, "amount 499 below the floor 500 for chain 2");
+
+    // Past its floors a message goes on to the guardians, none of which has signed: chain 3's own
+    // fee floor of 0 admits a fee the fallback would refuse, and each boundary is inclusive.
+    for message in [burn(0, 3, 500, 0), burn(0, 2, 50_000, 1_000), burn(0, 4, 5_000, 10)] {
+        let progress = relay(message, &rstore, &g, &set, &dest).await;
+        assert!(matches!(progress, Progress::AwaitingQuorum { have: 0, .. }), "{progress:?}");
+    }
+
+    // A lock is held to the lock floor only: it pays no relayer fee on Rand. One unit under the
+    // floor it is skipped; at the floor it goes on to the guardians.
+    dest.rand = Some(RandSubmitter {
+        cli: "/nonexistent/rand".into(),
+        extra_args: Vec::new(),
+        scratch: dir.path().join("scratch"),
+    });
+    relayer::register_recipient(&rstore, &[9; 32], "rand1registered").unwrap();
+    let why = floor_skip(relay(eth_lock(0, [9; 32]), &rstore, &g, &set, &dest).await);
+    assert_eq!(why, "amount 100000000 below the floor 100000001 for chain 1");
+    dest.floors.min_lock_amount = 100_000_000;
+    let progress = relay(eth_lock(0, [9; 32]), &rstore, &g, &set, &dest).await;
+    assert!(matches!(progress, Progress::AwaitingQuorum { have: 0, .. }), "{progress:?}");
+
+    // Nothing above made a guardian sign.
+    assert!(g
+        .stores
+        .iter()
+        .all(|s| s.sequences(api::SIGNED, 1).unwrap().is_empty()
+            && s.sequences(api::SIGNED, 2).unwrap().is_empty()));
+}
+
+async fn relay(message: Observed, store: &Store, g: &Guardians, set: &GuardianSet, dest: &Destinations) -> Progress {
+    relayer::relay_one(&message, store, &g.clients, set, dest)
+        .await
+        .unwrap()
+}
+
+fn floor_skip(progress: Progress) -> String {
+    match progress {
+        Progress::Skipped(why) => why,
+        other => panic!("expected Skipped, got {other:?}"),
+    }
 }
 
 /// An EVM destination whose `consumed()` answers `consumed`.

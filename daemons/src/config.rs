@@ -241,10 +241,33 @@ pub struct RelayerConfig {
     /// Tron `fee_limit` for a release, in sun.
     #[serde(default = "default_tron_fee_limit")]
     pub tron_fee_limit: u64,
-    /// Smallest relayer fee (attested, 8-decimal units) worth a release. 0
+    /// Smallest relayer fee (attested, 8-decimal units) worth a release, on
+    /// every destination that has no entry in `min_relayer_fee_by_chain`. 0
     /// relays everything.
     #[serde(default)]
     pub min_relayer_fee: u64,
+    /// Per destination chain (bridge chain id 2, 3, 4 or 5 as the key): the
+    /// smallest relayer fee worth a release there, in attested 8-decimal
+    /// units. A release costs this relayer gas on the destination, and gas
+    /// differs by chain; a chain without an entry uses `min_relayer_fee`
+    /// (monorepo #96).
+    #[serde(default)]
+    pub min_relayer_fee_by_chain: BTreeMap<String, u64>,
+    /// Smallest lock (attested 8-decimal units) this relayer mints on Rand.
+    /// A mint costs it a proof and a Rand fee whatever the amount, and a
+    /// deposit pays no relayer fee, so this is the only floor on that side.
+    /// 0 mints everything.
+    #[serde(default)]
+    pub min_lock_amount: u64,
+    /// Smallest release amount (the burn's attested amount, 8-decimal units)
+    /// this relayer delivers, on every destination that has no entry in
+    /// `min_release_amount_by_chain`. 0 delivers everything.
+    #[serde(default)]
+    pub min_release_amount: u64,
+    /// Per destination chain (2, 3, 4 or 5): the smallest release amount
+    /// delivered there; a chain without an entry uses `min_release_amount`.
+    #[serde(default)]
+    pub min_release_amount_by_chain: BTreeMap<String, u64>,
     /// `rand-bridge-cli` binary for Solana releases; its signer comes from
     /// `SOL_KEYPAIR` / `SOL_PRIVATE_KEY` in the relayer's own environment.
     pub solana_cli: Option<PathBuf>,
@@ -259,6 +282,86 @@ pub struct RelayerConfig {
     pub recipients_file: Option<PathBuf>,
     /// Where the recipient registration API listens; unset disables it.
     pub listen: Option<String>,
+}
+
+/// What a relayer declines to deliver because delivering it costs more than
+/// it is worth (monorepo #96). A message under a floor is skipped, not
+/// dropped: it stays pending, its attestation stays valid, and it is
+/// delivered as soon as the floor is lowered or another relayer takes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Floors {
+    /// Relayer fee floor for a destination without its own entry.
+    pub min_relayer_fee: u64,
+    /// Relayer fee floor per destination chain (2–5).
+    pub min_relayer_fee_by_chain: BTreeMap<u16, u64>,
+    /// Smallest lock minted on Rand.
+    pub min_lock_amount: u64,
+    /// Release amount floor for a destination without its own entry.
+    pub min_release_amount: u64,
+    /// Release amount floor per destination chain (2–5).
+    pub min_release_amount_by_chain: BTreeMap<u16, u64>,
+}
+
+impl Floors {
+    /// The smallest relayer fee worth a release on `to_chain`. Rand has
+    /// none: a mint's relayer fee is record-only there.
+    pub fn relayer_fee(&self, to_chain: u16) -> u64 {
+        if to_chain == bridge_codec::CHAIN_RAND {
+            return 0;
+        }
+        self.min_relayer_fee_by_chain
+            .get(&to_chain)
+            .copied()
+            .unwrap_or(self.min_relayer_fee)
+    }
+
+    /// The smallest transfer amount delivered to `to_chain`: the lock floor
+    /// for Rand, the release floor of that chain otherwise.
+    pub fn amount(&self, to_chain: u16) -> u64 {
+        if to_chain == bridge_codec::CHAIN_RAND {
+            return self.min_lock_amount;
+        }
+        self.min_release_amount_by_chain
+            .get(&to_chain)
+            .copied()
+            .unwrap_or(self.min_release_amount)
+    }
+}
+
+/// A `[relayer]` per-chain table as `chain -> value`. The keys are the
+/// release destinations, bridge chains 2 (Ethereum), 3 (BSC), 4 (Tron) and
+/// 5 (Solana); anything else is a typo that would silently leave a chain
+/// on the fallback.
+fn release_chain_table(table: &BTreeMap<String, u64>, name: &str) -> Result<BTreeMap<u16, u64>> {
+    table
+        .iter()
+        .map(|(key, value)| match key.parse::<u16>() {
+            Ok(chain @ 2..=5) => Ok((chain, *value)),
+            _ => Err(anyhow!(
+                "relayer.{name}: key {key:?} is not a release destination (2 Ethereum, 3 BSC, 4 Tron, 5 Solana)"
+            )),
+        })
+        .collect()
+}
+
+impl RelayerConfig {
+    /// The floors this section configures, with the per-chain tables keyed
+    /// by bridge chain id.
+    pub fn floors(&self) -> Result<Floors> {
+        Ok(Floors {
+            min_relayer_fee: self.min_relayer_fee,
+            min_relayer_fee_by_chain: release_chain_table(
+                &self.min_relayer_fee_by_chain,
+                "min_relayer_fee_by_chain",
+            )?,
+            min_lock_amount: self.min_lock_amount,
+            min_release_amount: self.min_release_amount,
+            min_release_amount_by_chain: release_chain_table(
+                &self.min_release_amount_by_chain,
+                "min_release_amount_by_chain",
+            )?,
+        })
+    }
 }
 
 fn default_evm_key_env() -> String {
@@ -473,10 +576,11 @@ impl Config {
     /// What this config lacks to run a guardian on a public chain (BR-601),
     /// one line each; empty when nothing is missing. Required: every watched
     /// chain (Rand, each `[[evm]]`, `[solana]`) read through at least two
-    /// distinct providers at an `rpc_quorum` of at least two (BR-4), a
-    /// non-empty `guardian.peers` (BR-502), a `[guardian.limits]` section
-    /// (BRG-1), and every `${NAME}` placeholder filled. An unfilled provider
-    /// or peer does not count.
+    /// distinct providers at an `rpc_quorum` of at least two (BR-4), Ethereum
+    /// and BSC read at `finality = "finalized"` and never at a confirmation
+    /// count (monorepo #95), a non-empty `guardian.peers` (BR-502), a
+    /// `[guardian.limits]` section (BRG-1), and every `${NAME}` placeholder
+    /// filled. An unfilled provider or peer does not count.
     pub fn mainnet_guardian_gaps(&self) -> Vec<String> {
         let mut gaps: Vec<String> = self
             .unresolved
@@ -498,6 +602,7 @@ impl Config {
         if let Some(s) = &self.solana {
             chain("solana", s.providers());
         }
+        gaps.extend(self.evm.iter().filter_map(EvmConfig::finality_gap));
         match &self.guardian {
             None => gaps.push("no [guardian] section".into()),
             Some(g) => {
@@ -550,6 +655,9 @@ impl Config {
         if let Some(s) = &self.solana {
             pubkey32(&s.program).context("solana.program")?;
             check_providers("solana", &s.rpc, &s.rpcs, s.rpc_quorum)?;
+        }
+        if let Some(r) = &self.relayer {
+            r.floors()?;
         }
         if let Some(g) = &self.governance {
             g.validate()?;
@@ -651,9 +759,40 @@ fn check_providers(what: &str, rpc: &str, rpcs: &[String], quorum: Option<usize>
     Ok(())
 }
 
+/// The bridge chains whose nodes report a finalized block of their own, under
+/// the `finalized` block tag of `eth_getBlockByNumber`, and which a guardian
+/// on a public chain must therefore read at that tag: 2 (Ethereum, Casper FFG)
+/// and 3 (BSC, fast finality, BEP-126).
+pub const FINALITY_TAG_CHAINS: [u16; 2] = [2, 3];
+
 impl EvmConfig {
     pub fn providers(&self) -> (Vec<String>, usize) {
         providers(&self.rpc, &self.rpcs, self.rpc_quorum)
+    }
+
+    /// Why this endpoint's `finality` is not fit for a guardian on a public
+    /// chain, if it is not (monorepo #95). A signature cannot be taken back
+    /// and a reorged lock can, so on a chain that reports its own finality
+    /// ([`FINALITY_TAG_CHAINS`]) a guardian waits for exactly that. A
+    /// confirmation count is a guess about block time and proposer turns that
+    /// a fork of the chain can make wrong without anyone editing this file:
+    /// BSC's 15 dated from 3-second blocks and is under one validator's turn
+    /// of 16 blocks today. `"safe"` and `"latest"` are refused with it: both
+    /// are ahead of finality.
+    pub fn finality_gap(&self) -> Option<String> {
+        if !FINALITY_TAG_CHAINS.contains(&self.chain) {
+            return None;
+        }
+        let found = match &self.finality {
+            Finality::Tag(tag) if tag == "finalized" => return None,
+            Finality::Tag(tag) => format!("{tag:?}"),
+            Finality::Confirmations(n) => format!("{n} (a confirmation count)"),
+        };
+        Some(format!(
+            "evm.{}: finality = {found}; chain {} reports its own finality, and a guardian on a \
+             public chain signs its locks only at finality = \"finalized\" (monorepo #95)",
+            self.name, self.chain
+        ))
     }
 }
 

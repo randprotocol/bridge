@@ -308,7 +308,7 @@ async fn lock_is_signed_and_a_burn_is_released_on_anvil() {
         endpoints,
         solana: None,
         rand: None,
-        min_relayer_fee: 0,
+        floors: Default::default(),
     };
 
     // With one guardian short of a quorum, nothing is submitted.

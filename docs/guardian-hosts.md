@@ -43,10 +43,12 @@ time, because the quorum tolerates two down.
 ## The mainnet guard (BR-601)
 
 On a public Rand chain (`rand.chain_id` 14 or higher, or none configured) `rand-guardian` refuses to
-start unless its config has all three controls:
+start unless its config has all of these controls:
 
 - every watched chain (Rand, each `[[evm]]`, `[solana]`) read through **at least two distinct
   providers** (`rpc` + `rpcs`) at an **`rpc_quorum` of at least 2** (BR-4);
+- Ethereum and BSC read at **`finality = "finalized"`**: a confirmation count, `"safe"` or
+  `"latest"` on a chain that reports its own finality is refused (monorepo #95);
 - a non-empty **`guardian.peers`** (BR-502);
 - a **`[guardian.limits]`** section (BRG-1).
 
@@ -160,6 +162,37 @@ Never take two droplets down at once while 7 and 8 are offline.
 Afterwards, record the roll (BR-602): date, host, binary sha256, config sha256, and the
 `--check-config` output. Then take a fleet snapshot.
 
+### Finality lines at the next roll (monorepo #95)
+
+The repository configs read BSC and Tron at `finality = "finalized"` since 2026-11-28. **The host
+files still carry `finality = 15` (BSC) and `finality = 19` (Tron) until an operator changes them**:
+`/etc/rand-guardian.toml` on guardians 1–6, the laptop copies for 7 and 8, and
+`/etc/rand-relayer.toml`. A binary built from this guard does not start on a public chain with a
+count on Ethereum or BSC, so the host file must change no later than the binary. The running
+binaries already accept the tag for any `[[evm]]` section, so the config line can change first, on
+its own, without a new build.
+
+Per host, inside the roll above (one host at a time, same quorum rule):
+
+1. Check that every BSC and Tron provider the host uses serves the tag, the keyed ones included.
+   BSC's quorum is 2 of 2, so one provider without it stops BSC signing on that host (it fails
+   closed: nothing is signed, nothing is lost):
+   `curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}' <provider URL>`
+   must return a block whose `number` is a few blocks behind `eth_blockNumber` (BSC: about 2 to 3
+   blocks; Tron, at `<origin>/jsonrpc`: about 18). `null` or an error means that provider does not
+   serve it: replace the provider before changing the line.
+2. In the host's toml set `finality = "finalized"` in the `bsc` and the `tron` section (Ethereum
+   has it already). Change nothing else: keep `start_block`; the cursors in `data_dir` carry over.
+3. `systemctl restart rand-guardian`, then in `journalctl -u rand-guardian` look for no
+   `no finalized block yet` errors on `bsc` or `tron` and for the cursors moving. With a new binary,
+   `--check-config` (step 3 of the roll) prints `config OK` only with these lines in place.
+4. The relayer's file takes the same two lines. It signs nothing, so there the change only stops it
+   observing locks the guardians will not sign yet.
+
+If BSC's fast finality stalls, its `finalized` block stops and so do BSC deposits, until it moves
+again. That is the intended behaviour; do not go back to a count. Rollback of this step is the
+backed-up toml.
+
 ### Provider independence (BR-4)
 
 That the providers of a chain are different parties is checked. A config whose `rpc_quorum` (two or more) one operator's URLs can
@@ -270,3 +303,11 @@ The relayer proves each mint's fee bundle itself (about 6 GB of memory a proof).
   off-host, private copy after registrations and on a schedule, and restore through
   `recipients_file` (BR-503; recipe in `daemons/README.md`, "Relayer").
 - Run one relayer at a time: two on one EVM key race each other's nonces.
+- **Floors** (monorepo #96): `daemons/mainnet/relayer.toml` carries `min_relayer_fee_by_chain`
+  (0 on every chain while the clients attach no relayer fee), `min_lock_amount` (0.10 token) and
+  `min_release_amount` (0.05 token). The keys need a relayer binary built from this change; an
+  older one refuses a file that has them (unknown key). The host's `/etc/rand-relayer.toml` has
+  none of them until the relayer is rebuilt and the lines are copied in. A transfer under a floor
+  is logged as `Skipped` at debug level and stays pending; lowering the floor and restarting
+  delivers it. Before the amount floors go live, publish the minimum where users type amounts
+  (randbridge.org, the wallet, `rand bridge-burn`), or an amount under it waits unexplained.

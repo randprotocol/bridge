@@ -119,6 +119,16 @@ against the issuer and the chain's explorer before whitelisting it.
   distinct operators and hardware; no host may hold five.
 - Custody counters bound the loss on each chain to what is actually held there, whatever an
   attestation says.
+- Each endpoint caps releases per transfer and per day, per token. The day is a fixed UTC day,
+  not a rolling 24 hours: a full cap can leave just before 00:00 UTC and another just after, so
+  the bound on what a compromised quorum can take from one endpoint in a short time is **twice
+  the daily cap** per token. Anyone can also use up a day's cap with their own transfers, which
+  delays everyone else's releases of that token on that endpoint until the next UTC day (and,
+  on Rand, mints until its window rolls). Nothing is lost: the attestations stay valid and are
+  submitted again. The endpoints are not upgradeable; a rolling window is on the list for the
+  next endpoint deploy (`docs/mainnet-deployment.md`, "Next endpoint deploy").
+- Guardians sign a lock only at the source chain's own finality: the `finalized` block on
+  Ethereum, BSC and Tron, `finalized` commitment on Solana. No chain is read at a block count.
 - Guardian upgrades cannot skip indices and old sets expire after a day, limiting the window in
   which a leaked old key set matters.
 - Keep the guardian set small. Solana refuses a set above `MAX_GUARDIANS` = 10, the largest whose

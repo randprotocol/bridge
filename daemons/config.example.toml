@@ -29,7 +29,12 @@ start_sequence = 0
 
 # ---- source endpoints ------------------------------------------------------
 # `finality` is what the guardian waits for before it signs. A signature
-# cannot be taken back; a reorged lock can. Use the chain's real finality.
+# cannot be taken back; a reorged lock can. Use the chain's real finality:
+# "finalized" asks the node for its own finalized block (eth_getBlockByNumber)
+# and is served by Ethereum, by BSC (fast finality, BEP-126) and by Tron (the
+# latest solidified block). A number is a count of blocks behind `latest`, for
+# a test chain: on a public Rand chain rand-guardian does not start with
+# anything but "finalized" on Ethereum or BSC (monorepo #95; --check-config).
 #
 # Several providers per chain (BR-4): every source section ([rand], [[evm]],
 # [solana]) takes `rpcs = [...]` beside `rpc`, and `rpc_quorum` (default a
@@ -59,7 +64,7 @@ chain = 3
 kind = "evm"
 rpc = "https://bsc-dataseed.bnbchain.org"
 contract = "0x0000000000000000000000000000000000000000"
-finality = 15                        # confirmations behind `latest`
+finality = "finalized"               # fast finality; never a block count (15 blocks is under one validator's turn)
 start_block = 0
 
 [[evm]]
@@ -68,7 +73,7 @@ chain = 4
 kind = "tron"
 rpc = "https://api.trongrid.io"      # the API origin; logs come from <rpc>/jsonrpc
 contract = "0x0000000000000000000000000000000000000000"   # EVM form (drop the 41 prefix)
-finality = 19                        # solidified
+finality = "finalized"               # the latest solidified block
 start_block = 0
 max_log_range = 1000
 
@@ -122,7 +127,13 @@ guardian_addresses = []
 evm_key_env = "RELAYER_EVM_KEY"      # pays gas for release() on Ethereum and BSC
 tron_key_env = "RELAYER_TRON_KEY"
 tron_fee_limit = 150000000           # sun
-min_relayer_fee = 0                  # attested (8-decimal) units; 0 relays everything
+# Floors (monorepo #96), all in attested 8-decimal units (100000000 = 1 token). A transfer under
+# one is skipped and stays pending; nothing is lost. 0 relays everything.
+min_relayer_fee = 0                  # smallest relayer fee worth a release, where no per-chain entry is set
+# min_relayer_fee_by_chain = { 2 = 100000000, 3 = 5000000 }   # per release destination (2, 3, 4, 5): that chain's gas cost
+# min_lock_amount = 10000000         # smallest lock minted on Rand
+# min_release_amount = 10000000      # smallest release delivered, where no per-chain entry is set
+# min_release_amount_by_chain = { 2 = 100000000 }             # per release destination (2, 3, 4, 5)
 solana_cli = "../solana/target/release/rand-bridge-cli"   # signer: SOL_KEYPAIR / SOL_PRIVATE_KEY
 rand_cli = "../../fullnode/target/release/rand"            # the wallet that pays for mints
 rand_cli_args = []

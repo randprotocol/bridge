@@ -51,7 +51,8 @@ on a running chain.
 
 ## Whitelist and the first round trip (2026-09-20)
 
-`setToken(token, true, 100, 1000)` (per transfer / per day, in whole tokens) on every endpoint:
+`setToken(token, true, 100, 1000)` (per transfer / per day, in whole tokens; the day is a fixed
+UTC day, so up to 2,000 can leave one endpoint across midnight) on every endpoint:
 Ethereum USDT `0x421ddbfff8fdbd56ec77037140b6e41bfe037bb9760721bd0789e1865428b662`, USDC
 `0xb2d52c0f7ff7cf88dd47dd731f4278a374e193cd6af579017c4303c06c53bea7`; BSC USDT
 `0x94748817ea25551910fedcaffc5b7a031f79f4ab46a4998197a5e063565b6125`, USDC
@@ -367,3 +368,22 @@ The burn ran with the v0.8.7 `rand` (sha256 `4ca4f908…90f8`, Linux x86-64 only
 no macOS build) on the cut build droplet, from a scratch copy of the shielded-4 key file that
 already sat there in `/root/cut22/fullnode/wallets/` (left by the cut session); the copy was
 removed afterwards. `rand-bridge-audit` was not run (owner's exclusion).
+
+## Next endpoint deploy
+
+The EVM and Tron endpoints are not upgradeable and the Solana program is upgraded only through
+`docs/solana-upgrade.md`. These changes wait for the next deployment of an endpoint; none is live.
+
+1. **Rolling cap window** (monorepo #99). The daily cap counts a fixed UTC day
+   (`block.timestamp / 1 days` in `RandBridgeBase`, the same day index in the Solana program), so
+   a full cap can leave on each side of 00:00 UTC. Replace it with a window that bounds any 24
+   hours (for example, usage that drains at `dailyCap / 86400` per second), on EVM, Tron and
+   Solana alike, and extend `test_release_caps` to cross midnight. Until then the bound is twice
+   the cap, and the guardians' own rolling window (`[guardian.limits]`) is the stand-in.
+2. **`withdrawFees` under the reentrancy lock** (BR-1001). Already in `evm/src` on `main` since
+   2026-11-17; the endpoints deployed on 2026-09-30 predate it. It ships with the next
+   deployment, with the Tron mirror regenerated from the same source.
+
+A cap that anyone can use up to delay others (monorepo #99, second part) has no contract fix:
+burns come from a shielded chain, so there is no sender to account per. Size the caps to expected
+volume and watch `rand-bridge-audit --limits`.

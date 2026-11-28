@@ -223,3 +223,61 @@ fn without_their_environment_the_mainnet_configs_name_exactly_the_missing_variab
         }
     }
 }
+
+/// monorepo #95: on a chain that reports its own finality (Ethereum, BSC) a public-chain guardian
+/// reads at `"finalized"`. A confirmation count is refused, and so are the tags ahead of finality.
+#[test]
+fn a_confirmation_count_on_ethereum_or_bsc_is_a_gap() {
+    let bsc = |finality: &str| {
+        let section = format!(
+            "[[evm]]\nname = \"bsc\"\nchain = 3\nkind = \"evm\"\nrpc = \"https://bsc-one.example\"\n\
+             rpcs = [\"https://bsc-two.example\"]\nrpc_quorum = 2\ncontract = \"{CONTRACT}\"\nfinality = {finality}\n\n[solana]"
+        );
+        hardened().replace("[solana]", &section)
+    };
+    assert_eq!(gaps(&bsc("\"finalized\"")), Vec::<String>::new());
+    // The setting the mainnet configs carried until this rule: 15 blocks behind the head.
+    let g = gaps(&bsc("15"));
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert!(has(&g, "evm.bsc: finality = 15 (a confirmation count)") && has(&g, "monorepo #95"), "{g:?}");
+    for (written, named) in [("0", "finality = 0 "), ("240", "finality = 240 "), ("\"safe\"", "finality = \"safe\""), ("\"latest\"", "finality = \"latest\"")] {
+        let g = gaps(&bsc(written));
+        assert!(g.len() == 1 && has(&g, "evm.bsc") && has(&g, named), "{written}: {g:?}");
+    }
+
+    // Ethereum alike.
+    for written in ["64", "\"safe\"", "\"latest\""] {
+        let g = gaps(&hardened().replace("finality = \"finalized\"", &format!("finality = {written}")));
+        assert!(g.len() == 1 && has(&g, "evm.ethereum: finality = ") && has(&g, "chain 2"), "{written}: {g:?}");
+    }
+
+    // The rule is about the chains that serve the tag. Tron is not held to it.
+    let tron = hardened().replace("name = \"ethereum\"\nchain = 2\nkind = \"evm\"", "name = \"tron\"\nchain = 4\nkind = \"tron\"");
+    for written in ["19", "\"finalized\""] {
+        let text = tron.replace("finality = \"finalized\"", &format!("finality = {written}"));
+        assert_eq!(gaps(&text), Vec::<String>::new(), "{written}");
+    }
+}
+
+/// The repository's mainnet configs wait for each chain's own finality: no block counts.
+#[test]
+fn every_mainnet_config_reads_its_evm_chains_at_finality() {
+    use bridge_daemons::config::Finality;
+    let names = (1..=8).map(|i| format!("guardian-{i}")).chain(["relayer".to_string()]);
+    for name in names {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("mainnet/{name}.toml"));
+        let config = Config::load_with(&path, |_| None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let mut chains: Vec<u16> = config.evm.iter().map(|e| e.chain).collect();
+        chains.sort_unstable();
+        assert_eq!(chains, vec![2, 3, 4], "{name}");
+        for e in &config.evm {
+            assert!(
+                matches!(&e.finality, Finality::Tag(tag) if tag == "finalized"),
+                "{name}: evm.{} is read at {:?}",
+                e.name,
+                e.finality
+            );
+            assert_eq!(e.finality_gap(), None, "{name}: evm.{}", e.name);
+        }
+    }
+}

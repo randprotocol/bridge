@@ -144,3 +144,80 @@ fn the_governance_section_names_the_timelock_and_admin_multisig_per_chain() {
         );
     }
 }
+
+const RELAYER: &str = "[relayer]\nguardians = [\"http://127.0.0.1:7071\"]\n";
+
+/// monorepo #96: the relayer's floors, one fallback and one table per release destination.
+#[test]
+fn the_relayer_floors_default_to_zero_and_are_set_per_destination() {
+    use bridge_daemons::config::Floors;
+    let floors = |extra: &str| {
+        load(&format!("{MINIMAL}\n{RELAYER}{extra}"))
+            .unwrap()
+            .relayer
+            .unwrap()
+            .floors()
+            .unwrap()
+    };
+    // Nothing configured: everything is relayed, on every chain.
+    let none = floors("");
+    assert_eq!(none, Floors::default());
+    for chain in 1..=5 {
+        assert_eq!((none.relayer_fee(chain), none.amount(chain)), (0, 0), "chain {chain}");
+    }
+
+    // The single key alone is the floor everywhere it applies: releases, never a mint on Rand.
+    let single = floors("min_relayer_fee = 7\nmin_release_amount = 9\n");
+    assert_eq!(single.relayer_fee(1), 0);
+    assert_eq!(single.amount(1), 0);
+    for chain in 2..=5 {
+        assert_eq!((single.relayer_fee(chain), single.amount(chain)), (7, 9), "chain {chain}");
+    }
+
+    // A chain's own entry wins, also when it is lower than the fallback or zero.
+    let per_chain = floors(
+        "min_relayer_fee = 7\nmin_relayer_fee_by_chain = { 2 = 100, 3 = 0 }\n\
+         min_lock_amount = 50\nmin_release_amount = 9\nmin_release_amount_by_chain = { 5 = 3 }\n",
+    );
+    assert_eq!(
+        [2, 3, 4, 5].map(|c| per_chain.relayer_fee(c)),
+        [100, 0, 7, 7]
+    );
+    assert_eq!([1, 2, 3, 4, 5].map(|c| per_chain.amount(c)), [50, 9, 9, 9, 3]);
+    assert_eq!(per_chain.relayer_fee(1), 0, "a mint pays no relayer fee on Rand");
+}
+
+#[test]
+fn a_floor_table_takes_release_destinations_only() {
+    for bad in [
+        "min_relayer_fee_by_chain = { 1 = 5 }",
+        "min_relayer_fee_by_chain = { 6 = 5 }",
+        "min_relayer_fee_by_chain = { bsc = 5 }",
+        "min_release_amount_by_chain = { 1 = 5 }",
+        "min_release_amount_by_chain = { 0 = 5 }",
+    ] {
+        let err = load(&format!("{MINIMAL}\n{RELAYER}{bad}\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("is not a release destination"), "{bad}: {err:#}");
+    }
+    assert!(
+        load(&format!("{MINIMAL}\n{RELAYER}min_relayer_fee_by_chain = {{ 2 = -1 }}\n")).is_err(),
+        "a floor is unsigned"
+    );
+}
+
+/// The mainnet relayer: every destination named, in attested 8-decimal units.
+#[test]
+fn the_mainnet_relayer_floors_are_what_the_clients_already_meet() {
+    let path = std::path::PathBuf::from(format!("{}/mainnet/relayer.toml", env!("CARGO_MANIFEST_DIR")));
+    let floors = Config::load(&path).unwrap().relayer.unwrap().floors().unwrap();
+    for chain in 2..=5 {
+        // Every official client attaches a relayer fee of 0 by default (monorepo #96): a floor
+        // above it would leave their releases undelivered. Raise the clients first.
+        assert_eq!(floors.relayer_fee(chain), 0, "chain {chain}");
+        assert!(floors.min_relayer_fee_by_chain.contains_key(&chain), "chain {chain} is named");
+        // 0.05 token, under the lock floor: a deposit at the lock floor can be withdrawn whole.
+        assert_eq!(floors.amount(chain), 5_000_000, "chain {chain}");
+        assert!(floors.amount(chain) < floors.min_lock_amount, "chain {chain}");
+    }
+    assert_eq!(floors.amount(1), 10_000_000, "0.10 token: the smallest lock minted");
+}
