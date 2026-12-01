@@ -127,6 +127,6 @@ cargo build-sbf --manifest-path programs/rand-bridge/Cargo.toml --sbf-out-dir "$
 SBF_OUT_DIR="$OUT" cargo test -p rand-bridge --test sbf_compute -- --ignored --nocapture
 ```
 
-`solana-program-test` 2 cannot execute sBPF v3, which is what `deploy/sol.sh`
+`solana-program-test` (2.x and 3.1 alike) cannot execute sBPF v3, which is what `deploy/sol.sh`
 ships: on a v3 binary every test here fails with `UnsupportedProgramId`. So
 this runs the default architecture, and v3 compute is unmeasured.

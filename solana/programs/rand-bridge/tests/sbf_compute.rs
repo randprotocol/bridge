@@ -15,6 +15,11 @@
 //! from the state an upgraded program finds. Each test sends the same legacy
 //! transaction the CLI does: a compute-unit limit, then the instruction.
 
+// solana-program-test 3.x marks its whole API deprecated as a notice that
+// v4 moves it behind the `agave-unstable-api` feature; the calls are the
+// supported 3.x interface.
+#![allow(deprecated)]
+
 use bridge_codec::{
     Attestation, Body, GuardianSetUpgrade, Payload, Signature, Transfer, CHAIN_RAND,
     GOVERNANCE_EMITTER,
@@ -27,9 +32,9 @@ use rand_bridge::state::{
     GuardianSetAccount, TokenRegistry, CHAIN_ID,
 };
 use sha3::{Digest as _, Keccak256};
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::{ProgramTest, ProgramTestContext};
 use solana_sdk::account::Account;
-use solana_sdk::compute_budget::ComputeBudgetInstruction;
 use solana_sdk::instruction::Instruction;
 use solana_sdk::program_option::COption;
 use solana_sdk::program_pack::Pack;

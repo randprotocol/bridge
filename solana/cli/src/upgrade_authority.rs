@@ -318,7 +318,10 @@ mod tests {
         let built = build_set_upgrade_authority(&program, &current, &new);
 
         // Program id: the BPF Upgradeable Loader, not the bridge program.
-        assert_eq!(built.program_id, solana_sdk::bpf_loader_upgradeable::id());
+        assert_eq!(
+            built.program_id,
+            solana_sdk_ids::bpf_loader_upgradeable::id()
+        );
 
         // Accounts: ProgramData (writable, non-signer), current authority
         // (signer, read-only), new authority (read-only, non-signer).
