@@ -8,6 +8,11 @@
 //! "the transaction failed", because the codes are the bridge's ABI and
 //! must mean the same thing here as on the EVM endpoints.
 
+// solana-program-test 3.x marks its whole API deprecated as a notice that
+// v4 moves it behind the `agave-unstable-api` feature; the calls are the
+// supported 3.x interface.
+#![allow(deprecated)]
+
 use bridge_codec::{
     Attestation, Body, GuardianSetUpgrade, Payload, Signature, Transfer, CHAIN_RAND,
     GOVERNANCE_EMITTER, GUARDIAN_GRACE_SECS,

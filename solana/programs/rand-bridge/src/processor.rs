@@ -28,7 +28,7 @@ use solana_program::program_error::ProgramError;
 use solana_program::program_pack::Pack;
 use solana_program::pubkey::Pubkey;
 use solana_program::rent::Rent;
-use solana_program::sysvar::Sysvar;
+use solana_program::sysvar::{Sysvar, SysvarSerialize};
 use solana_program::{msg, sysvar};
 use solana_sdk_ids::{bpf_loader_upgradeable, system_program};
 use solana_system_interface::instruction as system_instruction;
