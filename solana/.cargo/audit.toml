@@ -1,0 +1,16 @@
+# cargo-audit config for the solana/ workspace (read when `cargo audit` runs from solana/).
+# Each ignore is upstream-blocked: no patched release exists on the line Agave/Solana 3.x
+# depends on. Tracked in https://github.com/randprotocol/bridge/issues/21 — remove each
+# entry once Agave moves to ed25519-dalek 2.x / curve25519-dalek >= 5.1 and the lock updates.
+[advisories]
+ignore = [
+    # ed25519-dalek 1.0.1 double-public-key signing oracle. Dev-only: solana-program-test 3
+    # -> solana-runtime -> agave-precompiles. Not in the on-chain SBF build.
+    "RUSTSEC-2022-0093",
+    # curve25519-dalek 3.2.0 timing variability in Scalar29::sub. Same dev-only path.
+    "RUSTSEC-2024-0344",
+    # curve25519-dalek 3.2.0 / 4.1.3 AVX-512 backend scalar-mult bug. 3.2.0 is dev-only (above);
+    # 4.1.3 via solana-keypair 3 / solana-curve25519 (host side). The AVX-512 backend needs
+    # nightly + an explicit cfg and is not compiled in any of our builds.
+    "RUSTSEC-2026-0620",
+]
