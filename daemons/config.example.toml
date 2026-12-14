@@ -23,6 +23,10 @@ start_sequence = 0
 # and again on every poll, before a burn is read and before it is handed on to be signed, so
 # a node switched to another chain yields nothing to sign. rand-guardian does NOT START
 # without both lines; rand-relayer warns. A cut to a new chain changes both.
+# The guardian also reads the PQ co-signature schedule from this node every 60 s
+# (rand_getBridgeState: genesis_hash, pq_cosign_genesis_bound_from; rand_getHead), and the
+# relayer before each round, to decide between the chain-id co-signature (M1) and the
+# genesis-bound one (M3) (spec/PQ-COSIGNATURE.md §9). No extra key is needed: it is `rpc`.
 # TODO(chain-22 cut): chain 22's genesis hash exists only once the chain is cut (fullnode
 # deploy/cut-records/chain22.record); daemons/mainnet/cut-chain22.sh takes it as GENESIS_HASH.
 # genesis_hash = "<64 hex: the chain's genesis hash>"

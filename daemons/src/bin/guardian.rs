@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
     // The post-quantum half (spec/PQ-COSIGNATURE.md): a second key, and the
     // Rand chain id its co-signatures name. The id is configuration, checked
     // against the node before the first poll (below) — never taken from it.
-    let pq = match std::env::var(&section.pq_seed_env)
+    let mut pq = match std::env::var(&section.pq_seed_env)
         .ok()
         .filter(|v| !v.is_empty())
     {
@@ -140,10 +140,7 @@ async fn main() -> Result<()> {
                 "co-signing for Rand chain {rand_chain_id}; PQ public key {}…",
                 &hex::encode(pq_key.public_key())[..16]
             );
-            Some(guardian::PqSigner {
-                key: pq_key,
-                rand_chain_id,
-            })
+            Some(guardian::PqSigner::new(pq_key, rand_chain_id))
         }
         None => {
             tracing::warn!(
@@ -161,6 +158,15 @@ async fn main() -> Result<()> {
         "signing burns of Rand chain {rand_chain_id}, genesis {}",
         hex::encode(rand_genesis)
     );
+    // Which co-signature forms Rand takes (spec/PQ-COSIGNATURE.md §9): read now, so a release
+    // by hand below signs what the chain will verify, then again every
+    // COSIGN_SCHEDULE_REFRESH_SECS. A node that cannot be read never stops co-signing.
+    let rand_rpc = bridge_daemons::rpc::JsonRpc::new(&config.rand.rpc);
+    let mut schedule_read_at = None;
+    if let Some(pq) = pq.as_mut() {
+        refresh_schedule(pq, &rand_rpc, rand_chain_id, rand_genesis).await;
+        schedule_read_at = Some(std::time::Instant::now());
+    }
     let store = Store::open(&config.data_dir)?;
     let emitters = config.emitters()?;
     let limits = section
@@ -339,6 +345,15 @@ async fn main() -> Result<()> {
     }
 
     loop {
+        if let Some(pq) = pq.as_mut() {
+            let due = schedule_read_at.is_none_or(|at: std::time::Instant| {
+                at.elapsed() >= Duration::from_secs(guardian::COSIGN_SCHEDULE_REFRESH_SECS)
+            });
+            if due {
+                refresh_schedule(pq, &rand_rpc, rand_chain_id, rand_genesis).await;
+                schedule_read_at = Some(std::time::Instant::now());
+            }
+        }
         let guards = guardian::Guards {
             limits: limits.as_ref(),
             peers: &peers,
@@ -386,6 +401,23 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => { tracing::info!("stopping"); return Ok(()); }
         }
     }
+}
+
+/// One reading of the co-signature schedule from the Rand node, against the configured chain id
+/// and genesis hash; a failure keeps the last reading, marked stale.
+async fn refresh_schedule(
+    pq: &mut guardian::PqSigner,
+    rpc: &bridge_daemons::rpc::JsonRpc,
+    rand_chain_id: u64,
+    rand_genesis: [u8; 32],
+) {
+    let read = tokio::time::timeout(
+        Duration::from_secs(30),
+        bridge_daemons::sources::rand::cosign_schedule(rpc, Some(rand_chain_id), Some(rand_genesis)),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("the Rand node did not answer within 30 s")));
+    pq.update_schedule(read);
 }
 
 fn chain_label(config: &Config) -> String {

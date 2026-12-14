@@ -367,6 +367,76 @@ fn cosign_writes_a_pq_quorum_that_the_ledger_rules_accept() {
 }
 
 #[test]
+fn cosign_makes_the_genesis_bound_form_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(rotate(dir.path(), &[]).status.success());
+    let attestation_file = dir.path().join("rotation.hex");
+    let pq_file = pq_set(dir.path(), &[1, 2, 3]);
+    let genesis = [0x22u8; 32];
+    let run = |form: &str, genesis_arg: Option<&str>, out_name: &str| {
+        let mut c = gov();
+        c.args([
+            "cosign",
+            "--current-index",
+            "0",
+            "--current-guardians",
+            &current(),
+            "--yes",
+            "--rand-chain-id",
+            "22",
+            "--seed-envs",
+            "PQ1,PQ2,PQ3",
+            "--cosign-form",
+            form,
+            "--attestation-file",
+        ])
+        .arg(&attestation_file)
+        .arg("--pq-guardians-file")
+        .arg(&pq_file)
+        .arg("--out")
+        .arg(dir.path().join(out_name));
+        if let Some(g) = genesis_arg {
+            c.args(["--cosign-genesis", g]);
+        }
+        with_seeds(&mut c, &[1, 2, 3]);
+        c.output().unwrap()
+    };
+    let attestation = hex::decode(std::fs::read_to_string(&attestation_file).unwrap()).unwrap();
+    let mu = bridge_daemons::crypto::digest(bridge_codec::Attestation::body_bytes(&attestation).unwrap());
+    let guardians: Vec<Vec<u8>> = (1..=3)
+        .map(|i| PqKey::from_seed_hex(&seed(i)).unwrap().public_key())
+        .collect();
+    let read = |name: &str| -> Vec<PqSignature> {
+        serde_json::from_slice(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
+    };
+
+    // M3 needs a genesis hash.
+    let o = run("genesis-bound", None, "m3.json");
+    assert!(!o.status.success());
+    assert!(err(&o).contains("needs --cosign-genesis"), "{}", err(&o));
+
+    let g = hex::encode(genesis);
+    let o = run("genesis-bound", Some(&g), "m3.json");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("genesis-bound (rand-bridge-pq-cosign-3"), "{}", out(&o));
+    let m3 = read("m3.json");
+    pq::check_bound(&m3, &guardians, &genesis, 22, &mu).unwrap();
+    assert_eq!(pq::check(&m3, &guardians, 22, &mu), Err(pq::PqError::PqBadSignature));
+
+    // Both: M1 to --out, M3 beside it.
+    let o = run("both", Some(&g), "both.json");
+    assert!(o.status.success(), "{}", err(&o));
+    pq::check(&read("both.json"), &guardians, 22, &mu).unwrap();
+    pq::check_bound(&read("both.bound.json"), &guardians, &genesis, 22, &mu).unwrap();
+
+    // The default without a node to ask is today's: M1 only.
+    let o = run("auto", Some(&g), "auto.json");
+    assert!(o.status.success(), "{}", err(&o));
+    pq::check(&read("auto.json"), &guardians, 22, &mu).unwrap();
+    assert!(!dir.path().join("auto.bound.json").exists());
+}
+
+#[test]
 fn cosign_refuses_a_seed_that_is_not_a_guardian_and_a_short_quorum() {
     let dir = tempfile::tempdir().unwrap();
     assert!(rotate(dir.path(), &[]).status.success());

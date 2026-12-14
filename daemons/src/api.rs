@@ -31,6 +31,11 @@ pub struct SignedMessage {
     /// to Rand, when this guardian holds a PQ key (`spec/PQ-COSIGNATURE.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_signature: Option<String>,
+    /// The genesis-bound Dilithium2 co-signature (hex, 2,420 bytes) over `M3`
+    /// (`spec/PQ-COSIGNATURE.md` §9), once the Rand node schedules the switch to it.
+    /// Absent from older records and older guardians, and while no switch is scheduled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_bound: Option<String>,
 }
 
 /// What a guardian returned for one message, after the ECDSA signature has
@@ -39,6 +44,8 @@ pub struct Collected {
     pub address: [u8; 20],
     pub signature: RawSignature,
     pub pq_signature: Option<Vec<u8>>,
+    /// The genesis-bound co-signature (over `M3`), when the guardian served one.
+    pub pq_signature_bound: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,14 +222,12 @@ impl GuardianClient {
             );
         }
         let address = crypto::recover(&expected.digest, &signed.signature)?;
-        let pq_signature = signed
-            .pq_signature
-            .as_deref()
-            .and_then(|s| hex::decode(s).ok());
+        let unhex = |s: Option<&str>| s.and_then(|s| hex::decode(s).ok());
         Ok(Some(Collected {
             address,
             signature: signed.signature,
-            pq_signature,
+            pq_signature: unhex(signed.pq_signature.as_deref()),
+            pq_signature_bound: unhex(signed.pq_signature_bound.as_deref()),
         }))
     }
 }

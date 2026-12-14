@@ -85,16 +85,31 @@ fn destinations(config: &Config, section: &RelayerConfig) -> Result<Destinations
 }
 
 /// The set on Rand when there is a Rand chain to ask, the configured one
-/// otherwise.
-async fn guardian_set(rand: &JsonRpc, section: &RelayerConfig) -> Result<GuardianSet> {
+/// otherwise. With a switch to the genesis-bound co-signature scheduled
+/// (`spec/PQ-COSIGNATURE.md` §9), also the node's genesis hash and head, so the
+/// quorum is assembled in the form the next block is judged under.
+async fn guardian_set(rand: &JsonRpc, config: &Config, section: &RelayerConfig) -> Result<GuardianSet> {
     match bridge_daemons::sources::rand::bridge_state(rand).await {
         Ok(Some(state)) => {
             let rand_chain_id = bridge_daemons::sources::rand::chain_id(rand).await.ok();
+            let cosign = match state.pq_cosign_genesis_bound_from {
+                None => None,
+                Some(_) => Some(
+                    bridge_daemons::sources::rand::cosign_schedule(
+                        rand,
+                        config.rand.chain_id,
+                        config.rand.genesis()?,
+                    )
+                    .await
+                    .context("reading the PQ co-signature schedule")?,
+                ),
+            };
             return Ok(GuardianSet {
                 index: state.guardian_set_index,
                 keys: state.guardians,
                 pq_keys: state.pq_guardians,
                 rand_chain_id,
+                cosign,
             });
         }
         Ok(None) => {}
@@ -115,6 +130,7 @@ async fn guardian_set(rand: &JsonRpc, section: &RelayerConfig) -> Result<Guardia
         keys,
         pq_keys: Vec::new(),
         rand_chain_id: None,
+        cosign: None,
     })
 }
 
@@ -242,7 +258,7 @@ async fn main() -> Result<()> {
             tracing::warn!("rand: {e:#}");
         }
 
-        match guardian_set(&rand_rpc, &section).await {
+        match guardian_set(&rand_rpc, &config, &section).await {
             Ok(set) => {
                 for message in relayer::pending(&store)? {
                     let (chain, sequence) = (message.emitter_chain, message.sequence);

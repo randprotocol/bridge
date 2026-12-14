@@ -263,6 +263,7 @@ async fn nothing_a_guardian_says_is_taken_on_trust() {
         guardian: hex::encode(key.address()),
         signature: key.sign(&message.digest).unwrap(),
         pq_signature: Some("0a0b".into()),
+        pq_signature_bound: None,
     };
     let (client, _fake) = lying_guardian(honest.clone());
     let found = client.signature(&message).await.unwrap().unwrap();
@@ -589,6 +590,7 @@ fn only_deposits_addressed_to_rand_get_a_post_quantum_cosignature() {
     let pq = PqSigner {
         key: PqKey::from_seed_hex(&seed).unwrap(),
         rand_chain_id: 14,
+        schedule: None,
     };
 
     let deposit = eth_lock(0, [9; 32]);
@@ -620,6 +622,7 @@ fn set_of(keys: &[GuardianKey]) -> GuardianSet {
         keys: keys.iter().map(|k| k.address()).collect(),
         pq_keys: vec![],
         rand_chain_id: None,
+        cosign: None,
     }
 }
 
@@ -680,6 +683,7 @@ fn collected(
         address: key.address(),
         signature: key.sign(&message.digest).unwrap(),
         pq_signature: pq,
+        pq_signature_bound: None,
     }
 }
 
@@ -1160,6 +1164,67 @@ async fn a_rand_chain_that_lists_pq_guardians_gets_no_mint_without_their_quorum(
         .read_message::<relayer::Done>(relayer::DONE, 2, 0)
         .unwrap()
         .is_none());
+}
+
+/// Around the switch to the genesis-bound co-signature (spec/PQ-COSIGNATURE.md §9.4): the relayer
+/// submits the form its view of the head says, and when the node refuses it with the PQ signature
+/// error it retries once with the other form.
+#[tokio::test]
+async fn a_mint_refused_for_its_pq_form_is_retried_once_with_the_other() {
+    use bridge_daemons::pq::{self, CosignSchedule, PqSignature};
+    let (dir, rstore) = store();
+    let recipient = [0x42u8; 32];
+    relayer::register_recipient(&rstore, &recipient, "rand1someone").unwrap();
+    let message = eth_lock(0, recipient);
+    let genesis = [0x22u8; 32];
+    let h = 1_000;
+    let schedule = CosignSchedule {
+        genesis,
+        bound_from: Some(h),
+        head: h - 1,
+        fresh: true,
+    };
+    let keys = guardian_keys(3);
+    let pq_keys: Vec<PqKey> = (1..=3u8)
+        .map(|i| PqKey::from_seed_hex(&format!("{i:064x}")).unwrap())
+        .collect();
+    let mut clients = vec![];
+    let mut dirs = vec![];
+    for (i, key) in keys.iter().enumerate() {
+        let (d, gstore) = store();
+        let mut signer = PqSigner::new(PqKey::from_seed_hex(&format!("{:064x}", i + 1)).unwrap(), 14);
+        signer.schedule = Some(schedule);
+        assert!(guardian::sign_one(&gstore, key, Some(&signer), &emitters(), &message).unwrap());
+        clients.push(serve(&gstore, key).await.0);
+        dirs.push(d);
+    }
+    let mut set = set_of(&keys);
+    set.pq_keys = pq_keys.iter().map(PqKey::public_key).collect();
+    set.rand_chain_id = Some(14);
+    set.cosign = Some(schedule);
+    let mut dest = no_destinations();
+    dest.rand = Some(RandSubmitter {
+        cli: tool(
+            dir.path(),
+            r#"n=$(cat "$0.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$0.n"
+prev=""; for a in "$@"; do if [ "$prev" = "--pq" ]; then cp "${a#@}" "$0.pq$n"; fi; prev="$a"; done
+if [ $n -eq 1 ]; then echo "Error: bridge: PQ co-signature 0 does not verify" >&2; exit 1; fi
+echo minted-2"#,
+        ),
+        extra_args: vec![],
+        scratch: dir.path().join("scratch"),
+    });
+    let progress = relayer::relay_one(&message, &rstore, &clients, &set, &dest)
+        .await
+        .unwrap();
+    assert_eq!(progress, Progress::Done(Outcome::Submitted("minted-2".into())));
+    let read = |n: u8| -> Vec<PqSignature> {
+        serde_json::from_slice(&std::fs::read(dir.path().join(format!("tool.sh.pq{n}"))).unwrap()).unwrap()
+    };
+    // head + 1 = H: M3 first, then M1.
+    assert_eq!(pq::check_bound(&read(1), &set.pq_keys, &genesis, 14, &message.digest), Ok(()));
+    assert_eq!(pq::check(&read(2), &set.pq_keys, 14, &message.digest), Ok(()));
+    assert_eq!(std::fs::read_to_string(dir.path().join("tool.sh.n")).unwrap().trim(), "2", "one retry");
 }
 
 #[test]

@@ -182,6 +182,7 @@ fn guardians_cosign_deposits_only_and_the_relayer_assembles_the_pq_quorum() {
         let pq = PqSigner {
             key: PqKey::from_seed_hex(f["pq_guardians"][i]["seed"].as_str().unwrap()).unwrap(),
             rand_chain_id: chain_id,
+            schedule: None,
         };
         let store = Store::open(&tmp.path().join(i.to_string())).unwrap();
         assert!(sign_one(&store, &key, Some(&pq), &emitters, &deposit).unwrap());
@@ -202,6 +203,7 @@ fn guardians_cosign_deposits_only_and_the_relayer_assembles_the_pq_quorum() {
             address: key.address(),
             signature: d.signature,
             pq_signature: Some(pq_signature),
+            pq_signature_bound: None,
         });
         keys.push(key.address());
     }
@@ -211,6 +213,7 @@ fn guardians_cosign_deposits_only_and_the_relayer_assembles_the_pq_quorum() {
         keys,
         pq_keys: guardians(&f),
         rand_chain_id: Some(chain_id),
+        cosign: None,
     };
     let quorum = assemble_pq(&deposit, &set, &collected).expect("a PQ quorum");
     assert_eq!(quorum.len(), 5);
@@ -229,6 +232,7 @@ fn guardians_cosign_deposits_only_and_the_relayer_assembles_the_pq_quorum() {
         keys: set.keys.clone(),
         pq_keys: set.pq_keys.clone(),
         rand_chain_id: Some(chain_id),
+        cosign: None,
     };
     misaligned.keys.reverse();
     let quorum = assemble_pq(&deposit, &misaligned, &collected).expect("still a PQ quorum");
@@ -241,6 +245,7 @@ fn guardians_cosign_deposits_only_and_the_relayer_assembles_the_pq_quorum() {
         keys: vec![[9u8; 20]; 6],
         pq_keys: set.pq_keys.clone(),
         rand_chain_id: Some(chain_id),
+        cosign: None,
     };
     assert!(
         assemble_pq(&deposit, &strangers, &collected).is_some(),

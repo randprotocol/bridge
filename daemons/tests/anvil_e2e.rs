@@ -298,6 +298,7 @@ async fn lock_is_signed_and_a_burn_is_released_on_anvil() {
         keys: keys.iter().map(|k| k.address()).collect(),
         pq_keys: Vec::new(),
         rand_chain_id: None,
+        cosign: None,
     };
     let mut endpoints = std::collections::BTreeMap::new();
     endpoints.insert(

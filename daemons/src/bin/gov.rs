@@ -99,6 +99,75 @@ impl BindingArgs {
     }
 }
 
+/// Which co-signature form(s) `cosign` makes (spec/PQ-COSIGNATURE.md §9): `M1`
+/// (`rand-bridge-pq-cosign-1`, chain id only) and/or `M3` (`rand-bridge-pq-cosign-3`,
+/// genesis-bound), by the guardian's rule or by hand.
+#[derive(Args)]
+struct CosignFormArgs {
+    /// `auto`: with --rand-rpc, what a guardian signs now (M1 while the node schedules no switch,
+    /// both until the switch height plus the grace window, then M3); without it, M1.
+    /// `chain-id`: M1. `genesis-bound`: M3. `both`: M1 to --out and M3 to --out-bound.
+    #[arg(long, value_enum, default_value = "auto")]
+    cosign_form: CosignFormChoice,
+    /// The chain's 32-byte genesis hash, hex: what M3 binds. With --rand-rpc too, the two must agree.
+    #[arg(long = "cosign-genesis")]
+    genesis: Option<String>,
+    /// A Rand node to read the switch height, head and genesis hash from (after checking that it
+    /// serves --rand-chain-id).
+    #[arg(long = "cosign-rand-rpc")]
+    rand_rpc: Option<String>,
+    /// Where the M3 quorum goes when both forms are made (default: --out with `.bound.json`).
+    #[arg(long)]
+    out_bound: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CosignFormChoice {
+    Auto,
+    ChainId,
+    GenesisBound,
+    Both,
+}
+
+impl CosignFormArgs {
+    /// The forms to make and, when M3 is one of them, the genesis hash it binds.
+    async fn resolve(&self, rand_chain_id: u64) -> Result<(bridge_daemons::pq::Forms, Option<[u8; 32]>)> {
+        use bridge_daemons::pq::Forms;
+        let given = self
+            .genesis
+            .as_deref()
+            .map(bridge_daemons::config::hex32)
+            .transpose()
+            .context("--cosign-genesis")?;
+        let schedule = match &self.rand_rpc {
+            Some(url) => Some(
+                bridge_daemons::sources::rand::cosign_schedule(
+                    &bridge_daemons::rpc::JsonRpc::new(url),
+                    Some(rand_chain_id),
+                    given,
+                )
+                .await
+                .context("reading the co-signature schedule from --cosign-rand-rpc")?,
+            ),
+            None => None,
+        };
+        let genesis = schedule.map(|s| s.genesis).or(given);
+        let forms = match self.cosign_form {
+            CosignFormChoice::Auto => schedule.map_or(
+                Forms { chain_id: true, genesis_bound: false },
+                |s| s.guardian_forms(),
+            ),
+            CosignFormChoice::ChainId => Forms { chain_id: true, genesis_bound: false },
+            CosignFormChoice::GenesisBound => Forms { chain_id: false, genesis_bound: true },
+            CosignFormChoice::Both => Forms { chain_id: true, genesis_bound: true },
+        };
+        if forms.genesis_bound && genesis.is_none() {
+            bail!("the genesis-bound form (M3) needs --cosign-genesis <hex> or --cosign-rand-rpc <url>");
+        }
+        Ok((forms, genesis))
+    }
+}
+
 #[derive(Args)]
 struct PqQuorumArgs {
     #[arg(long)]
@@ -279,8 +348,11 @@ enum Command {
         /// Environment variables holding 32-byte PQ seeds (a quorum or more), comma-separated.
         #[arg(long, value_delimiter = ',')]
         seed_envs: Vec<String>,
+        /// Where the quorum goes: the `M1` quorum, or the `M3` one when only `M3` is made.
         #[arg(long)]
         out: PathBuf,
+        #[command(flatten)]
+        form: CosignFormArgs,
     },
     /// Rand-only: a PQ guardian quorum over `ListBacking` (spec/PQ-COSIGNATURE.md §8).
     PqList {
@@ -726,6 +798,7 @@ async fn main() -> Result<()> {
             pq_guardians_file,
             seed_envs,
             out,
+            form,
         } => {
             use bridge_daemons::governance::{describe, verify_for_cosign, Cosignable};
             use bridge_daemons::pq;
@@ -781,17 +854,35 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|k| hex::decode(k.as_str().unwrap_or_default()).context("pq_guardians entry"))
                 .collect::<Result<_>>()?;
-            let mut found = Vec::new();
-            for var in &seed_envs {
-                let key = pq::PqKey::from_seed_hex(&take_env(var)?)?;
-                let index = pq_guardians
-                    .iter()
-                    .position(|k| *k == key.public_key())
-                    .ok_or_else(|| anyhow!("{var} is not the seed of any key in pq_guardians"))?;
-                found.push((index as u8, key.sign(rand_chain_id, &mu)));
+            let (forms, genesis) = form.resolve(rand_chain_id).await?;
+            let keys = seed_envs
+                .iter()
+                .map(|var| {
+                    let key = pq::PqKey::from_seed_hex(&take_env(var)?)?;
+                    let index = pq_guardians
+                        .iter()
+                        .position(|k| *k == key.public_key())
+                        .ok_or_else(|| anyhow!("{var} is not the seed of any key in pq_guardians"))?;
+                    Ok((index as u8, key))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut outputs = Vec::new();
+            if forms.chain_id {
+                outputs.push((pq::Form::ChainId, out.clone()));
             }
-            let quorum =
-                pq::assemble(&found, &pq_guardians, rand_chain_id, &mu).ok_or_else(|| {
+            if forms.genesis_bound {
+                let path = match (&form.out_bound, forms.chain_id) {
+                    (Some(p), _) => p.clone(),
+                    (None, true) => out.with_extension("bound.json"),
+                    (None, false) => out.clone(),
+                };
+                outputs.push((pq::Form::GenesisBound, path));
+            }
+            for (f, path) in outputs {
+                let m = f.message(&genesis.unwrap_or_default(), rand_chain_id, &mu);
+                let found: Vec<(u8, Vec<u8>)> =
+                    keys.iter().map(|(i, k)| (*i, k.sign_raw(&m))).collect();
+                let quorum = pq::assemble_raw(&found, &pq_guardians, &m).ok_or_else(|| {
                     anyhow!(
                         "{} co-signers, but {} keys need {}",
                         found.len(),
@@ -799,15 +890,23 @@ async fn main() -> Result<()> {
                         pq::quorum(pq_guardians.len())
                     )
                 })?;
-            pq::check(&quorum, &pq_guardians, rand_chain_id, &mu)
-                .map_err(|e| anyhow!("self-check failed: {e:?}"))?;
-            std::fs::write(&out, serde_json::to_vec(&quorum)?)?;
-            println!(
-                "co-signed mu 0x{} for Rand chain {rand_chain_id} by PQ guardians {:?} -> {}",
-                hex::encode(mu),
-                quorum.iter().map(|s| s.index).collect::<Vec<_>>(),
-                out.display()
-            );
+                pq::check_raw(&quorum, &pq_guardians, &m)
+                    .map_err(|e| anyhow!("self-check failed: {e:?}"))?;
+                std::fs::write(&path, serde_json::to_vec(&quorum)?)?;
+                let what = match f {
+                    pq::Form::ChainId => String::new(),
+                    pq::Form::GenesisBound => format!(
+                        " genesis-bound (rand-bridge-pq-cosign-3, genesis {})",
+                        hex::encode(genesis.unwrap_or_default())
+                    ),
+                };
+                println!(
+                    "co-signed mu 0x{} for Rand chain {rand_chain_id}{what} by PQ guardians {:?} -> {}",
+                    hex::encode(mu),
+                    quorum.iter().map(|s| s.index).collect::<Vec<_>>(),
+                    path.display()
+                );
+            }
         }
         Command::PqList {
             quorum,

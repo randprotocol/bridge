@@ -74,6 +74,7 @@ fn signed_by(key: &GuardianKey, m: &Observed) -> SignedMessage {
         guardian: hex::encode(key.address()),
         signature: key.sign(&m.digest).unwrap(),
         pq_signature: None,
+        pq_signature_bound: None,
     }
 }
 
@@ -214,6 +215,7 @@ async fn a_window_deferred_transfer_is_peer_checked_before_it_signs() {
             guardian: hex::encode(keys[1].address()),
             signature: keys[1].sign(&other.digest).unwrap(),
             pq_signature: None,
+            pq_signature_bound: None,
         })
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(4100));

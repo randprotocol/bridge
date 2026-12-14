@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use crate::api::{GuardianClient, SignedMessage, SIGNED};
 use crate::crypto::GuardianKey;
 use crate::message::{check_signable, Emitters, Observed};
-use crate::pq::PqKey;
+use crate::pq::{CosignSchedule, Forms, PqKey};
 use crate::limits::{self, Limits};
 use crate::sources::{Located, Source};
 use crate::store::Store;
@@ -73,6 +73,87 @@ pub struct Refused {
 pub struct PqSigner {
     pub key: PqKey,
     pub rand_chain_id: u64,
+    /// What the Rand node last said about the switch to the genesis-bound co-signature
+    /// (`spec/PQ-COSIGNATURE.md` §9), refreshed by the daemon every
+    /// [`COSIGN_SCHEDULE_REFRESH_SECS`]. `None` (never read) signs `M1` only, as before.
+    pub schedule: Option<CosignSchedule>,
+}
+
+/// How often the guardian asks its Rand node for the co-signature schedule: not on every
+/// signature. The switch height is set ahead by an operator, so a minute's lag is nothing
+/// against [`crate::pq::GENESIS_BOUND_GRACE`].
+pub const COSIGN_SCHEDULE_REFRESH_SECS: u64 = 60;
+
+impl PqSigner {
+    /// A signer that has not read a schedule: `M1` only.
+    pub fn new(key: PqKey, rand_chain_id: u64) -> PqSigner {
+        PqSigner {
+            key,
+            rand_chain_id,
+            schedule: None,
+        }
+    }
+
+    /// Which forms it signs now (spec §9.3).
+    pub fn forms(&self) -> Forms {
+        match &self.schedule {
+            Some(s) => s.guardian_forms(),
+            None => Forms {
+                chain_id: true,
+                genesis_bound: false,
+            },
+        }
+    }
+
+    /// The co-signatures over `mu`, hex: `(M1, M3)`, each when its form is signed.
+    pub fn cosign(&self, mu: &[u8; 32]) -> (Option<String>, Option<String>) {
+        let forms = self.forms();
+        let m1 = forms
+            .chain_id
+            .then(|| hex::encode(self.key.sign(self.rand_chain_id, mu)));
+        let m3 = match (&self.schedule, forms.genesis_bound) {
+            (Some(s), true) => Some(hex::encode(self.key.sign_bound(&s.genesis, self.rand_chain_id, mu))),
+            _ => None,
+        };
+        (m1, m3)
+    }
+
+    /// Takes a fresh reading from the node, or — when the node could not be read — keeps
+    /// the last one, marked stale: a stale schedule with a switch signs both forms, so the
+    /// guardian never stops co-signing because its Rand RPC is down.
+    pub fn update_schedule(&mut self, read: Result<CosignSchedule>) {
+        match read {
+            Ok(s) => {
+                let forms = s.guardian_forms();
+                if self.schedule.map(|o| (o.bound_from, o.guardian_forms())) != Some((s.bound_from, forms)) {
+                    let signing = match (forms.chain_id, forms.genesis_bound) {
+                        (true, false) => "M1 (rand-bridge-pq-cosign-1)",
+                        (true, true) => "M1 and M3 (rand-bridge-pq-cosign-1 and -3)",
+                        _ => "M3 (rand-bridge-pq-cosign-3)",
+                    };
+                    tracing::info!(
+                        "PQ co-signature schedule: switch height {:?}, head {}: co-signing {signing}",
+                        s.bound_from,
+                        s.head
+                    );
+                }
+                self.schedule = Some(s);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "PQ co-signature schedule not refreshed ({e:#}); co-signing with the last \
+                     known one{}",
+                    match self.schedule {
+                        Some(CosignSchedule { bound_from: Some(_), .. }) => ": M1 and M3 until the node answers",
+                        _ => " (M1)",
+                    }
+                );
+                if let Some(s) = &mut self.schedule {
+                    s.fresh = false;
+                }
+            }
+        }
+    }
 }
 
 /// What a guardian checks beyond the signing policy before it signs.
@@ -665,18 +746,18 @@ fn sign_checked(
         }
     }
     let signature = key.sign(&message.digest)?;
-    // Only what Rand will verify is co-signed: releases stay classical.
-    let pq_signature = match pq {
-        Some(pq) if message.to_chain() == Some(bridge_codec::CHAIN_RAND) => {
-            Some(hex::encode(pq.key.sign(pq.rand_chain_id, &message.digest)))
-        }
-        _ => None,
+    // Only what Rand will verify is co-signed: releases stay classical. Which forms, M1
+    // and/or the genesis-bound M3, follows the node's schedule (spec/PQ-COSIGNATURE.md §9).
+    let (pq_signature, pq_signature_bound) = match pq {
+        Some(pq) if message.to_chain() == Some(bridge_codec::CHAIN_RAND) => pq.cosign(&message.digest),
+        _ => (None, None),
     };
     let signed = SignedMessage {
         message: message.clone(),
         guardian: hex::encode(key.address()),
         signature,
         pq_signature,
+        pq_signature_bound,
     };
     store.write_message(SIGNED, chain, sequence, &signed)?;
     // Its delay record, if it had one, has done its work.
