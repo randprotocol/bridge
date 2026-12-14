@@ -56,6 +56,12 @@ pub struct BridgeState {
     /// Dilithium2 public keys, index-aligned with `guardians`; empty on a
     /// chain that does not require the co-signature.
     pub pq_guardians: Vec<Vec<u8>>,
+    /// `genesis_hash`: the chain's genesis hash, as `rand_getGenesisHash` serves it; `None`
+    /// from a node older than the genesis-bound co-signature (spec/PQ-COSIGNATURE.md §9).
+    pub genesis_hash: Option<[u8; 32]>,
+    /// `pq_cosign_genesis_bound_from`: the first height whose blocks verify co-signatures
+    /// over `M3` only; `None` when the node serves `null` or no such field.
+    pub pq_cosign_genesis_bound_from: Option<u64>,
 }
 
 /// The Rand chain's id, as the node serves it.
@@ -98,7 +104,85 @@ pub async fn bridge_state(rpc: &JsonRpc) -> Result<Option<BridgeState>> {
             .as_u64()
             .ok_or_else(|| anyhow!("no burn_sequence"))?,
         pq_guardians: pq_guardians(&v["pq_guardians"])?,
+        genesis_hash: served_genesis(&v)?,
+        pq_cosign_genesis_bound_from: bound_from(&v)?,
     }))
+}
+
+/// `rand_getBridgeState.genesis_hash`: absent or `null` from an older node.
+fn served_genesis(v: &serde_json::Value) -> Result<Option<[u8; 32]>> {
+    match &v["genesis_hash"] {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => crate::config::hex32(s)
+            .map(Some)
+            .map_err(|e| anyhow!("rand_getBridgeState: genesis_hash: {e:#}")),
+        other => bail!("rand_getBridgeState: genesis_hash is not a hex string: {other}"),
+    }
+}
+
+/// `rand_getBridgeState.pq_cosign_genesis_bound_from`: a height, `null` (the switch is not
+/// scheduled on this chain), or absent (an older node: the same as `null`). Anything else is an
+/// error, never read as "not scheduled".
+fn bound_from(v: &serde_json::Value) -> Result<Option<u64>> {
+    match &v["pq_cosign_genesis_bound_from"] {
+        serde_json::Value::Null => Ok(None),
+        n => n.as_u64().map(Some).ok_or_else(|| {
+            anyhow!("rand_getBridgeState: pq_cosign_genesis_bound_from is not a height: {n}")
+        }),
+    }
+}
+
+/// The node's head height (`rand_getHead` → `{"height": …}`).
+pub async fn head_height(rpc: &JsonRpc) -> Result<u64> {
+    let v = rpc.call("rand_getHead", json!([])).await?;
+    let h = &v["height"];
+    h.as_u64()
+        .or_else(|| crate::rpc::quantity(h).ok())
+        .ok_or_else(|| anyhow!("rand_getHead: no height in {v}"))
+}
+
+/// What the node says about the switch to the genesis-bound co-signature (spec/PQ-COSIGNATURE.md
+/// §9): its `genesis_hash` and `pq_cosign_genesis_bound_from` (`rand_getBridgeState`) and its
+/// head (`rand_getHead`). `expected_chain_id` and `expected_genesis` are the configured values:
+/// a node that serves another chain id or another genesis hash is an error, and `M3` is always
+/// made over the configured hash when there is one. A node that serves no `genesis_hash` is
+/// asked `rand_getGenesisHash` when none is configured.
+pub async fn cosign_schedule(
+    rpc: &JsonRpc,
+    expected_chain_id: Option<u64>,
+    expected_genesis: Option<[u8; 32]>,
+) -> Result<crate::pq::CosignSchedule> {
+    if let Some(expected) = expected_chain_id {
+        let served = chain_id(rpc).await?;
+        if served != expected {
+            bail!(
+                "rand.chain_id is {expected} but the node at {} serves chain {served}: not \
+                 reading the co-signature schedule of another chain",
+                rpc.shown()
+            );
+        }
+    }
+    let v = rpc.call("rand_getBridgeState", json!([])).await?;
+    let served = served_genesis(&v)?;
+    let bound_from = bound_from(&v)?;
+    let genesis = match (expected_genesis, served) {
+        (Some(e), Some(s)) if e != s => bail!(
+            "rand_getBridgeState serves genesis_hash {} but rand.genesis_hash is {}: not reading \
+             the co-signature schedule of another chain",
+            hex::encode(s),
+            hex::encode(e)
+        ),
+        (Some(e), _) => e,
+        (None, Some(s)) => s,
+        (None, None) => genesis_hash(rpc).await?,
+    };
+    let head = head_height(rpc).await?;
+    Ok(crate::pq::CosignSchedule {
+        genesis,
+        bound_from,
+        head,
+        fresh: true,
+    })
 }
 
 /// The post-quantum keys, index-aligned with the guardians. An entry that does not decode is

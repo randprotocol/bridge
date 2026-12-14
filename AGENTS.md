@@ -81,7 +81,15 @@ read it before touching anything there, it is worked on by many sessions in para
   layouts (`spec/PQ-COSIGNATURE.md` §8). `rand-bridge-gov pause|pq-unpause|pq-list|pq-register`
   take `--genesis <hex>` / `--rand-rpc <url>` since the BRG-901 fix (branch `audit/v10`); **a
   kept-ready pause file is valid for one chain at one nonce — re-make it for chain 21** with the
-  genesis above. The mint co-signature stays chain-id-only, by design.
+  genesis above. The mint co-signature stays chain-id-only, by design — **until the fullnode
+  v0.8.11 height-gated fork (monorepo #97, `spec/PQ-COSIGNATURE.md` §9):** from
+  `pq_cosign_genesis_bound_from` a node verifies attestation co-signatures over
+  `M3 = "rand-bridge-pq-cosign-3" ‖ genesis ‖ chain_id ‖ mu` only. Guardians sign both forms once a
+  height is scheduled (`pq_signature` + `pq_signature_bound`), `M3` only from `H + 50 000`; the
+  relayer picks by `head + 1 >= H` and retries once with the other form on `PqBadSignature`.
+  Vectors: `vectors/pq-cosignatures-genesis.json` (genesis = 32 × 0x22, chain 99), generated and
+  checked by `daemons/tests/pq_genesis_vectors.rs`; `vectors/pq-cosignatures.json` is unchanged.
+  Roll guardians and the relayer BEFORE the fork height is set.
 - **Audit v10 fixes on `audit/v10` (not deployed as of 2026-10-15):** BRG-901 (above); BR-401 — a
   Rand cursor past the chain's `burn_sequence` stops either daemon at startup and is an error on
   every poll, the startup chain-id check is hard (a silent or contradicting node stops the daemon;

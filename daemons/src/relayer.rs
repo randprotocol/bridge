@@ -14,7 +14,7 @@ use crate::api::{Collected, GuardianClient};
 use crate::config::Floors;
 use crate::crypto::RawSignature;
 use crate::message::Observed;
-use crate::pq::{self, PqSignature};
+use crate::pq::{self, CosignSchedule, Form, PqSignature};
 use crate::sources::Source;
 use crate::store::Store;
 use crate::submit::evm::EvmSubmitter;
@@ -42,6 +42,29 @@ pub struct GuardianSet {
     /// co-signatures name. Empty / `None` when Rand does not require them.
     pub pq_keys: Vec<Vec<u8>>,
     pub rand_chain_id: Option<u64>,
+    /// The node's switch to the genesis-bound co-signature (`spec/PQ-COSIGNATURE.md` §9):
+    /// its genesis hash, `pq_cosign_genesis_bound_from` and head. `None` when the set did not
+    /// come from a Rand node: then the quorum is over `M1`, as before.
+    pub cosign: Option<CosignSchedule>,
+}
+
+impl GuardianSet {
+    /// The form a mint submitted now is judged under (spec §9.4): `M3` once the next block,
+    /// `head + 1`, is at or past the node's switch height; `M1` otherwise.
+    pub fn pq_form(&self) -> Form {
+        self.cosign
+            .as_ref()
+            .map_or(Form::ChainId, CosignSchedule::relayer_form)
+    }
+
+    /// The form to try when the node refuses the first one with `PqBadSignature`: only around a
+    /// scheduled switch, where the relayer's view of the head may be a block off.
+    pub fn pq_fallback(&self) -> Option<Form> {
+        self.cosign
+            .as_ref()
+            .filter(|s| s.bound_from.is_some())
+            .map(|_| self.pq_form().other())
+    }
 }
 
 /// Builds the attestation for `message` from whatever signatures are in
@@ -61,17 +84,38 @@ pub fn assemble(
 
 /// The Dilithium2 quorum for a message addressed to Rand: each guardian's
 /// co-signature is filed under the index its ECDSA address has in the set,
-/// verified, and exactly a quorum kept (`spec/PQ-COSIGNATURE.md` §6).
+/// verified, and exactly a quorum kept (`spec/PQ-COSIGNATURE.md` §6), in the
+/// form the node takes now ([`GuardianSet::pq_form`]).
 pub fn assemble_pq(
     message: &Observed,
     set: &GuardianSet,
     collected: &[Collected],
 ) -> Option<Vec<PqSignature>> {
+    assemble_pq_as(message, set, collected, set.pq_form())
+}
+
+/// [`assemble_pq`] in a given form: `M1` from each guardian's `pq_signature`, `M3` from its
+/// `pq_signature_bound`. `M3` needs the set's genesis hash, so a set without a schedule has no
+/// `M3` quorum.
+pub fn assemble_pq_as(
+    message: &Observed,
+    set: &GuardianSet,
+    collected: &[Collected],
+    form: Form,
+) -> Option<Vec<PqSignature>> {
     let chain_id = set.rand_chain_id?;
+    let genesis = match form {
+        Form::ChainId => [0u8; 32], // not part of M1
+        Form::GenesisBound => set.cosign.as_ref()?.genesis,
+    };
+    let m = form.message(&genesis, chain_id, &message.digest);
     let found: Vec<(u8, Vec<u8>)> = collected
         .iter()
         .filter_map(|c| {
-            let signature = c.pq_signature.clone()?;
+            let signature = match form {
+                Form::ChainId => c.pq_signature.clone(),
+                Form::GenesisBound => c.pq_signature_bound.clone(),
+            }?;
             // Normally a guardian's PQ key sits at the index of its ECDSA
             // key. It need not: the PQ set does not move with an ECDSA
             // rotation (spec §5), and chain 14 starts with `guardians` at set
@@ -82,12 +126,21 @@ pub fn assemble_pq(
             let index = aligned.into_iter().chain(0..set.pq_keys.len()).find(|&i| {
                 set.pq_keys
                     .get(i)
-                    .is_some_and(|key| pq::verify(key, chain_id, &message.digest, &signature))
+                    .is_some_and(|key| pq::verify_raw(key, &m, &signature))
             })?;
             Some((index as u8, signature))
         })
         .collect();
-    pq::assemble(&found, &set.pq_keys, chain_id, &message.digest)
+    pq::assemble_raw(&found, &set.pq_keys, &m)
+}
+
+/// Whether a submission was refused because a co-signature did not verify (`PqBadSignature`,
+/// shown by the node as "PQ co-signature <i> does not verify"): around the switch, the sign
+/// that the other form is the one the block was judged under.
+pub fn is_pq_bad_signature(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("PqBadSignature")
+        || (text.contains("PQ co-signature") && text.contains("does not verify"))
 }
 
 fn assemble_inner(
@@ -344,10 +397,14 @@ pub async fn relay_one(
         match assemble_pq(message, set, &signatures) {
             Some(list) => Some(list),
             None => {
+                let form = set.pq_form();
                 return Ok(Progress::AwaitingQuorum {
                     have: signatures
                         .iter()
-                        .filter(|c| c.pq_signature.is_some())
+                        .filter(|c| match form {
+                            Form::ChainId => c.pq_signature.is_some(),
+                            Form::GenesisBound => c.pq_signature_bound.is_some(),
+                        })
                         .count(),
                     need: pq::quorum(set.pq_keys.len()),
                 })
@@ -360,12 +417,33 @@ pub async fn relay_one(
     let outcome = if to_chain == CHAIN_RAND {
         let to =
             recipient_address(store, &transfer.to)?.ok_or_else(|| anyhow!("recipient vanished"))?;
-        destinations
-            .rand
-            .as_ref()
-            .expect("checked above")
+        let rand = destinations.rand.as_ref().expect("checked above");
+        match rand
             .mint(&attestation, &message.digest, &to, pq_quorum.as_deref())
-            .await?
+            .await
+        {
+            Ok(outcome) => outcome,
+            // Around the switch (spec §9.4) the block may be judged under the other form than
+            // the relayer's view of the head says: one more try with it, when it has a quorum.
+            Err(e) if pq_quorum.is_some() && is_pq_bad_signature(&e) => {
+                let Some(other) = set
+                    .pq_fallback()
+                    .and_then(|form| assemble_pq_as(message, set, &signatures, form).map(|q| (form, q)))
+                else {
+                    return Err(e);
+                };
+                tracing::warn!(
+                    chain = message.emitter_chain,
+                    sequence = message.sequence,
+                    "mint refused with a PQ signature error ({e:#}); retrying once with the {:?} \
+                     co-signatures",
+                    other.0
+                );
+                rand.mint(&attestation, &message.digest, &to, Some(&other.1))
+                    .await?
+            }
+            Err(e) => return Err(e),
+        }
     } else if to_chain == CHAIN_SOLANA {
         destinations
             .solana

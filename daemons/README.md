@@ -108,6 +108,15 @@ relayer ◀──GET /v1/signature/{emitter_chain}/{sequence}──────�
   (`spec/PQ-COSIGNATURE.md`): a second quorum the chain-14 ledger requires on every mint, over
   `"rand-bridge-pq-cosign-1" ‖ rand_chain_id ‖ mu`. Releases stay classical. The seed is generated on
   the operator's host and never leaves it; only the 1,312-byte public key goes into the genesis.
+- **Follows the Rand node's switch to the genesis-bound co-signature** (`spec/PQ-COSIGNATURE.md` §9,
+  monorepo #97): every 60 s it reads `genesis_hash` and `pq_cosign_genesis_bound_from` from
+  `rand_getBridgeState` and the head from `rand_getHead` on `rand.rpc` (no new configuration; the
+  chain id and genesis are checked against `rand.chain_id` and `rand.genesis_hash`). While no switch
+  is scheduled it signs `M1` only, byte-identical to before; once one is scheduled at height `H` it
+  signs both `M1` and `M3 = "rand-bridge-pq-cosign-3" ‖ genesis ‖ rand_chain_id ‖ mu` until the head
+  reaches `H + 50 000` (`GENESIS_BOUND_GRACE`), then `M3` only. `M3` is stored and served as
+  `pq_signature_bound` beside `pq_signature`. A node that cannot be read never stops co-signing: the
+  guardian keeps the last schedule and, if it had a switch, signs both forms (logged as a warning).
 - Serves `GET /v1/signature/{chain}/{sequence}` and `GET /v1/health`. A signature carries no
   guardian index: `mu` covers the body only, so after a rotation the same signature is simply
   assembled under the new set's indices. That is all "re-signing under the current set" takes.
@@ -188,6 +197,10 @@ Nothing here is deployed by merging it. Before a guardian host gets a binary bui
 - For a deposit on a chain that lists `pq_guardians`, also collects the co-signatures, verifies
   each under the key at its guardian's index, keeps exactly a quorum and hands it to the wallet
   (`rand bridge-mint @att --pq @pq.json --to …`); short of either quorum nothing is submitted.
+  Which co-signatures: from the node's `pq_cosign_genesis_bound_from` `H`, its genesis hash and head,
+  `pq_signature_bound` verified over `M3` once `head + 1 >= H`, `pq_signature` over `M1` before
+  (`spec/PQ-COSIGNATURE.md` §9.4); a mint the node refuses with its PQ-signature error is retried
+  once with the other form when a quorum of it is in hand.
 - Checks `consumed(digest)` first and treats "already consumed" as done: relayers race, by design.
 
 ## Governance: rotating the guardian set
@@ -215,6 +228,13 @@ on Rand a `BridgeAttest` carrying it (after the bridged chain is cut; its genesi
 A superseded set keeps verifying *transfers* for 86,400 s, so leave a day between rotating away from
 exposed keys and whitelisting anything. The Dilithium2 set is not changed by a rotation
 (`spec/PQ-COSIGNATURE.md` §5).
+
+`rand-bridge-gov cosign` (the PQ quorum a rotation carries on Rand) makes the co-signature form the
+node takes (`spec/PQ-COSIGNATURE.md` §9): `--cosign-form auto` (default) with
+`--cosign-rand-rpc <url>` follows the guardian's rule from the node's schedule, and without it signs
+`M1` as before; `--cosign-form chain-id | genesis-bound | both` chooses by hand, `M3` needing
+`--cosign-genesis <hex>` or `--cosign-rand-rpc`. With both, `M1` goes to `--out` and `M3` to
+`--out-bound` (default `<out>.bound.json`).
 
 ## Governance on Rand: pause, unpause, list, register
 
